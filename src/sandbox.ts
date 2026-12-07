@@ -7,7 +7,7 @@ import type { CommandResult } from "./types.ts";
 export function isolated(
   work: string,
   command: string[],
-  options: { browser?: boolean; input?: string } = {},
+  options: { browser?: boolean; cli?: boolean; input?: string } = {},
 ): CommandResult {
   if (process.platform !== "linux")
     throw new Error("The local execution adapter needs Linux with bubblewrap");
@@ -60,6 +60,12 @@ export function isolated(
   ]) {
     if (existsSync(dir)) args.push("--ro-bind", dir, dir);
   }
+  if (options.cli)
+    args.push(
+      "--ro-bind",
+      resolve(import.meta.dirname, "cli-driver.mjs"),
+      "/qa/cli-driver.mjs",
+    );
   if (options.browser) {
     const chromium =
       process.env.TASKGRAPH_CHROMIUM ||
@@ -112,7 +118,7 @@ export function isolated(
     command,
     exitCode: result.status ?? 1,
     output:
-      options.browser && result.status === 0
+      (options.browser || options.cli) && result.status === 0
         ? result.stdout
         : (result.stdout + result.stderr).slice(-16_000),
   };

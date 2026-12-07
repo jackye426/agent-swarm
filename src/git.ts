@@ -9,7 +9,7 @@ import {
 } from "node:fs";
 import { dirname, join, relative, resolve, sep } from "node:path";
 
-export function git(dir: string, ...args: string[]) {
+export function gitRaw(dir: string, ...args: string[]) {
   return execFileSync(
     "git",
     [
@@ -35,7 +35,10 @@ export function git(dir: string, ...args: string[]) {
         GIT_TERMINAL_PROMPT: "0",
       },
     },
-  ).trimEnd();
+  );
+}
+export function git(dir: string, ...args: string[]) {
+  return gitRaw(dir, ...args).trimEnd();
 }
 export function makeRepo(dir: string, source: string, branch: string) {
   const repository = realpathSync(source);

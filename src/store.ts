@@ -66,10 +66,10 @@ export class Store {
       this.event(kind, data);
     });
   }
-  events() {
+  events(after = 0) {
     return this.db
-      .prepare("SELECT * FROM events ORDER BY seq")
-      .all()
+      .prepare("SELECT * FROM events WHERE seq > ? ORDER BY seq")
+      .all(after)
       .map((r) => ({
         seq: Number(r.seq),
         at: String(r.at),
@@ -78,17 +78,16 @@ export class Store {
       }));
   }
   saveProposal(m: Mission) {
-    this.db
-      .prepare("INSERT OR IGNORE INTO revisions VALUES (?, ?)")
-      .run(
-        m.revision,
-        JSON.stringify({
-          brief: m.brief,
-          contract: m.contract,
-          milestones: m.milestones,
-          project: m.project,
-        }),
-      );
+    this.db.prepare("INSERT OR IGNORE INTO revisions VALUES (?, ?)").run(
+      m.revision,
+      JSON.stringify({
+        brief: m.brief,
+        proposalBase: m.proposalBase,
+        contract: m.contract,
+        milestones: m.milestones,
+        project: m.project,
+      }),
+    );
     this.persist(m, "proposal", { revision: m.revision });
   }
   prepare(m: Mission, handoff: unknown) {

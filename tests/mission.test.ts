@@ -1,8 +1,9 @@
 import assert from "node:assert/strict";
-import { execFileSync, spawnSync } from "node:child_process";
+import { execFileSync, spawn, spawnSync } from "node:child_process";
 import { test, type TestContext } from "node:test";
 import {
   cpSync,
+  readFileSync,
   mkdtempSync,
   rmSync,
   symlinkSync,
@@ -10,6 +11,14 @@ import {
 } from "node:fs";
 import { join, resolve } from "node:path";
 import { tmpdir } from "node:os";
+import { Agent } from "../src/agent.ts";
+import { cliProbe } from "../src/cli-validation.ts";
+import {
+  handoffFindings,
+  reportFindings,
+  validateGate,
+} from "../src/findings.ts";
+import { exportReview, missionReview } from "../src/review.ts";
 import { checkout, git, safePath } from "../src/git.ts";
 import {
   appendNodeTest,
@@ -34,6 +43,7 @@ import {
   type Feature,
   type Handoff,
   type Mission,
+  type Report,
 } from "../src/types.ts";
 
 const example = resolve(import.meta.dirname, "../examples/booking");
@@ -538,7 +548,9 @@ test("a configured fixture is present at initialization and outside worker edit 
   const fixture = m.project.initialTestFixtures!.CANCEL;
   const create = (
     module: string,
-    key: "initialTestFixtures" | "correctiveTestFixtures" = "initialTestFixtures",
+    key:
+      | "initialTestFixtures"
+      | "correctiveTestFixtures" = "initialTestFixtures",
   ) => {
     writeFileSync(
       config,
@@ -568,4 +580,475 @@ test("a configured fixture is present at initialization and outside worker edit 
     () => create("fixtures/missing.mjs", "correctiveTestFixtures"),
     /ENOENT/,
   );
+});
+
+test("an incomplete worker and coverage suggestion survive reopening and dispatch redelivery", async (t) => {
+  const { store, home, m } = setup(t);
+  const available = spawnSync("bwrap", [
+    "--unshare-user",
+    "--ro-bind",
+    "/",
+    "/",
+    "--",
+    "/bin/true",
+  ]);
+  if (available.status !== 0)
+    return t.skip("requires a working Bubblewrap sandbox");
+  let outcomes = 0;
+  t.mock.method(Agent.prototype, "ask", async (prompt: string) => {
+    if (prompt.includes("Design ONE"))
+      return {
+        path: "test/booking.test.mjs",
+        title: "a booking displays confirmation",
+        imports: [{ module: "booking.mjs", names: ["book"] }],
+        setup: [],
+        assertions: [
+          {
+            actualExpression: "book([], 'Sam')",
+            expectedExpression: "'Booking confirmed'",
+          },
+        ],
+      };
+    if (prompt.includes("Implement the smallest"))
+      return {
+        expectedBehavior: "Record the guest and return the confirmation.",
+        files: [
+          {
+            path: "booking.mjs",
+            content:
+              "export function book(rows, name) { rows.push({ name, status: 'Booked' }); return 'Booking confirmed'; }",
+          },
+        ],
+      };
+    if (prompt.includes("Hand back")) {
+      const partial = ++outcomes === 1;
+      return {
+        outcome: partial ? "partial" : "success",
+        completed: "Added the booking behavior and exercised the suite.",
+        remaining: partial
+          ? ["Review the attempted edit with a fresh worker."]
+          : [],
+        issues: partial
+          ? [
+              {
+                severity: "suggestion",
+                description:
+                  "Consider covering optional appointment reminders.",
+              },
+            ]
+          : [],
+        skillFeedback: { followed: true, deviations: [], suggestions: [] },
+      };
+    }
+    return {
+      "F-2": {
+        action: "dismiss",
+        reason:
+          "Appointment reminders are outside the approved booking contract.",
+      },
+    };
+  });
+  await control(store, "approve", [m.revision]);
+  const partial = await step(store);
+  assert.equal(partial.stage, "triage", partial.blocked ?? "");
+  assert.equal(partial.head, m.base);
+  assert.deepEqual(partial.handoffs, []);
+  assert.deepEqual(
+    partial.findings?.map((f) => f.kind),
+    ["unfinished", "advisory"],
+  );
+  const reopened = new Store(home);
+  t.after(() => reopened.close());
+  const decided = await step(reopened, partial.version);
+  assert.equal(decided.stage, "worker", decided.blocked ?? "");
+  assert.deepEqual(
+    decided.findings?.map((f) => f.decisions[0].action),
+    ["retry", "dismiss"],
+  );
+  assert.equal((await step(store, partial.version)).version, decided.version);
+  const retried = await step(store, decided.version);
+  assert.equal(retried.stage, "scrutiny", retried.blocked ?? "");
+  assert.equal(
+    (await step(reopened, decided.version)).version,
+    retried.version,
+  );
+  assert.equal(outcomes, 2);
+  assert.equal(retried.handoffs.length, 1);
+  const item = missionReview(reopened, "CONFIRM").traces[0];
+  assert.deepEqual(
+    item.attempts.map((a) => a.status),
+    ["incomplete", "accepted"],
+  );
+  assert.match(
+    readFileSync(join(home, item.attempts[0].handoff.patchEvidence), "utf8"),
+    /test\/booking.test.mjs/,
+  );
+  assert.deepEqual(
+    item.attempts.map((a) => a.handoff.attempt),
+    item.attempts.map((a) => a.dispatch),
+  );
+  assert.deepEqual(
+    item.findings[0].decisions.map((d) => d.action),
+    ["retry", "verified"],
+  );
+  assert.equal(item.findings[1].decisions.length, 1);
+});
+
+test("required findings survive stale proofs and ordinary operator controls; fresh passes close them", async (t) => {
+  const { store, m } = setup(t);
+  await control(store, "approve", [m.revision]);
+  m.approved = m.revision;
+  const report = (
+    role: Report["role"],
+    verdict: "pass" | "fail",
+    session: string,
+  ): Report => ({
+    role,
+    session,
+    revision: m.revision,
+    candidate: m.head,
+    milestone: 0,
+    results: [{ id: "CONFIRM", verdict, observed: session }],
+  });
+  const failed = report("browser", "fail", "missing-notice");
+  m.reports = [report("scrutiny", "pass", "scrutiny-1"), failed];
+  reportFindings(m, failed);
+  validateGate(m);
+  store.persist(m, "validation", failed);
+  assert.equal(m.stage, "correct");
+  await assert.rejects(
+    control(store, "resolve", ["F-1", "dismiss", "works locally"]),
+    /unanswered/,
+  );
+  assert.equal(
+    (await control(store, "resume", [])).findings![0].decisions.length,
+    0,
+  );
+  m.reports.push({
+    ...report("browser", "pass", "different-revision"),
+    revision: "stale",
+  });
+  validateGate(m);
+  assert.equal(m.stage, "correct");
+  assert.equal(m.findings![0].decisions.length, 0);
+  m.reports.push(report("browser", "pass", "browser-only-rerun"));
+  validateGate(m);
+  assert.equal(m.stage, "scrutiny");
+  assert.equal(m.findings![0].decisions.length, 0);
+  m.reports.push(
+    report("scrutiny", "pass", "scrutiny-2"),
+    report("browser", "pass", "observed-notice"),
+  );
+  validateGate(m);
+  assert.equal(m.stage, "complete");
+  assert.equal(m.findings![0].decisions[0].action, "verified");
+  assert.deepEqual(m.findings![0].decisions[0].validationSessions, [
+    "scrutiny-2",
+    "observed-notice",
+  ]);
+});
+
+test("retry limits survive restarts, require a reason and cannot be cleared by resume", async (t) => {
+  const { store, m } = setup(t);
+  await control(store, "approve", [m.revision]);
+  m.approved = m.revision;
+  const partial = (session: string): Handoff => ({
+    feature,
+    session,
+    mission: m.id,
+    milestone: 0,
+    revision: m.revision,
+    base: m.head,
+    candidate: m.head,
+    outcome: "failure",
+    completed: "Attempted the feature",
+    remaining: ["Booking still fails"],
+    issues: [],
+    skillFeedback: { followed: true, deviations: [], suggestions: [] },
+    commands: [],
+    tests: [],
+  });
+  handoffFindings(m, partial("first"), false);
+  m.stage = "triage";
+  m.triageReturn = "worker";
+  store.persist(m, "incomplete_handoff", partial("first"));
+  const retry = await step(store);
+  handoffFindings(retry, partial("second"), false);
+  retry.stage = "triage";
+  retry.triageReturn = "worker";
+  store.persist(retry, "incomplete_handoff", partial("second"));
+  const stopped = await step(store);
+  assert.match(stopped.blocked ?? "", /Resolve findings F-2/);
+  assert.equal((await control(store, "resume", [])).blocked, stopped.blocked);
+  await assert.rejects(
+    control(store, "resolve", ["F-2", "dismiss", "skip"]),
+    /Unsupported/,
+  );
+  await assert.rejects(control(store, "resolve", ["F-2", "retry"]), /reason/);
+  const resolved = await control(store, "resolve", [
+    "F-2",
+    "retry",
+    "Use the approved fixture.",
+  ]);
+  assert.equal(resolved.blocked, null);
+  assert.equal((await step(store)).stage, "worker");
+  assert.equal(resolved.findings![1].decisions.at(-1)?.by, "operator");
+});
+
+test("registry, cursor watch and a portable review work on an existing directory", (t) => {
+  const { home, m } = setup(t);
+  const env = { ...process.env, TASKGRAPH_HOME: join(home, "registry") };
+  const cli = (...args: string[]) =>
+    execFileSync(
+      process.execPath,
+      [resolve(import.meta.dirname, "../src/cli.ts"), ...args],
+      { encoding: "utf8", env },
+    );
+  assert.deepEqual(JSON.parse(cli("list")), []);
+  cli("status", home);
+  assert.equal(JSON.parse(cli("list"))[0].id, m.id);
+  const events = JSON.parse(cli("events", m.id));
+  assert.equal(
+    JSON.parse(
+      cli("watch", m.id, "--after", String(events.at(-2).seq), "--once"),
+    ).seq,
+    events.at(-1).seq,
+  );
+  assert.equal(
+    cli("watch", m.id, "--after", String(events.at(-1).seq), "--once"),
+    "",
+  );
+  assert.deepEqual(
+    JSON.parse(cli("review", m.id, "--assertion", "CONFIRM")).traces[0]
+      .features,
+    [feature],
+  );
+  const out = join(home, "export");
+  assert.equal(JSON.parse(cli("review", m.id, "--export", out)).head, m.head);
+  assert.match(
+    git(home, "bundle", "list-heads", join(out, "mission.bundle")),
+    new RegExp(m.head),
+  );
+  const db = new Store(home);
+  try {
+    assert.throws(() => exportReview(db, out), /already exists/);
+    assert.throws(() => missionReview(db, "UNKNOWN"), /Unknown assertion/);
+  } finally {
+    db.close();
+  }
+});
+
+test("covered review suggestions cite both passing sessions without dispatching another worker", async (t) => {
+  const { store, m } = setup(t);
+  m.approved = m.revision;
+  const scrutiny: Report = {
+    role: "scrutiny",
+    session: "review",
+    revision: m.revision,
+    candidate: m.head,
+    milestone: 0,
+    results: [{ id: "CONFIRM", verdict: "pass", observed: "passed checks" }],
+    notes: [
+      {
+        feature: feature.id,
+        assertions: ["CONFIRM"],
+        session: "reviewer-1",
+        text: "Consider adding an empty-name test.",
+      },
+    ],
+  };
+  const browser: Report = {
+    ...scrutiny,
+    role: "browser",
+    session: "browser",
+    notes: [],
+  };
+  m.reports = [scrutiny, browser];
+  reportFindings(m, scrutiny);
+  reportFindings(m, {
+    ...scrutiny,
+    session: "review-2",
+    notes: scrutiny.notes!.map((n) => ({ ...n, session: "reviewer-2" })),
+  });
+  validateGate(m);
+  assert.equal(m.stage, "triage");
+  store.persist(m, "validation", browser);
+  const complete = await step(store, m.version);
+  assert.equal(complete.stage, "complete");
+  assert.equal(complete.corrections.length, 0);
+  assert.equal(complete.findings!.length, 1);
+  assert.equal(complete.findings![0].origins.length, 2);
+  assert.deepEqual(complete.findings![0].decisions[0].validationSessions, [
+    "review",
+    "browser",
+  ]);
+  assert.equal(complete.findings![0].decisions[0].action, "dismiss");
+});
+test("scoped follow-ups inherit the owner and survive redelivery as one feature", async (t) => {
+  const { store, m } = setup(t);
+  m.approved = m.revision;
+  const h: Handoff = {
+    feature,
+    mission: m.id,
+    milestone: 0,
+    base: m.base,
+    candidate: m.head,
+    revision: m.revision,
+    session: "worker-1",
+    outcome: "success",
+    completed: "Implemented booking",
+    remaining: [],
+    issues: [
+      {
+        severity: "non_blocking",
+        description: "A second booking overwrites the first record.",
+      },
+    ],
+    skillFeedback: { followed: true, deviations: [], suggestions: [] },
+    commands: [],
+    tests: [],
+  };
+  m.handoffs = [h];
+  handoffFindings(m, h, true);
+  m.stage = "triage";
+  m.triageReturn = "validated";
+  store.persist(m, "fixture");
+  t.mock.method(Agent.prototype, "ask", async () => ({
+    "F-1": {
+      action: "follow_up",
+      reason: "Both visitors must keep their booked records.",
+    },
+  }));
+  const decided = await step(store, m.version);
+  assert.equal(decided.stage, "worker");
+  const [follow] = decided.corrections;
+  assert.equal(follow.findingId, "F-1");
+  assert.deepEqual(follow.files, feature.files);
+  assert.deepEqual(follow.fulfills, ["CONFIRM"]);
+  assert.deepEqual(follow.dependsOn, [feature.id]);
+  assert.equal((await step(store, m.version)).corrections.length, 1);
+});
+test("a revised brief only supersedes an open finding when the operator approves its new scope", async (t) => {
+  const { store, home, m } = setup(t);
+  await control(store, "approve", [m.revision]);
+  m.approved = m.revision;
+  reportFindings(m, {
+    role: "browser",
+    session: "broken",
+    revision: m.revision,
+    candidate: m.head,
+    milestone: 0,
+    results: [{ id: "CONFIRM", verdict: "fail", observed: "notice absent" }],
+  });
+  store.persist(m, "fixture");
+  const brief = join(home, "revision.md");
+  writeFileSync(
+    brief,
+    "Keep the booking confirmation, update the wording of the proposal.",
+  );
+  const revised = await control(store, "revise", [brief]);
+  assert.deepEqual(revised.findings![0].decisions, []);
+  revised.contract = m.contract;
+  revised.milestones = m.milestones;
+  revised.revision = proposalDigest(revised);
+  revised.stage = "approval";
+  store.saveProposal(revised);
+  const approved = await control(store, "approve", [revised.revision]);
+  assert.equal(approved.findings![0].decisions.at(-1)?.action, "supersede");
+  assert.equal(approved.findings![1].revision, revised.revision);
+  assert.deepEqual(approved.findings![1].assertions, ["CONFIRM"]);
+  assert.deepEqual(approved.findings![1].decisions, []);
+});
+
+test(
+  "watch stays attached through approval and resumes by event sequence",
+  { timeout: 12000 },
+  async (t) => {
+    const { store, home, m } = setup(t);
+    const env = { ...process.env, TASKGRAPH_HOME: join(home, "registry") };
+    const script = resolve(import.meta.dirname, "../src/cli.ts");
+    execFileSync(process.execPath, [script, "status", home], { env });
+    const cursor = store.events().at(-1)!.seq;
+    const child = spawn(
+      process.execPath,
+      [script, "watch", m.id, "--after", String(cursor)],
+      { env, stdio: ["ignore", "pipe", "pipe"] },
+    );
+    t.after(() => child.kill());
+    let output = "";
+    child.stdout.on("data", (chunk) => {
+      output += chunk.toString();
+    });
+    const closed = new Promise<number | null>((done, reject) => {
+      child.once("close", done);
+      child.once("error", reject);
+    });
+    const first = new Promise((done) => child.stdout.once("data", done));
+    store.event("watch_fixture_ready", {});
+    await first;
+    const approved = await control(store, "approve", [m.revision]);
+    approved.stage = "complete";
+    store.persist(approved, "fixture_completed");
+    assert.equal(await closed, 0);
+    const seen = output
+      .trim()
+      .split("\n")
+      .map((line) => JSON.parse(line));
+    assert.deepEqual(
+      seen.map((e) => e.seq),
+      store.events(cursor).map((e) => e.seq),
+    );
+    assert.deepEqual(
+      seen.map((e) => e.kind),
+      ["watch_fixture_ready", "approve", "fixture_completed"],
+    );
+  },
+);
+
+test("the CLI witness checks the process result and reads fresh JSON after exit", (t) => {
+  const available = spawnSync("bwrap", [
+    "--unshare-user",
+    "--ro-bind",
+    "/",
+    "/",
+    "--",
+    "/bin/true",
+  ]);
+  if (available.status !== 0)
+    return t.skip("requires a working Bubblewrap sandbox");
+  const { home } = setup(t);
+  const work = join(home, "work");
+  writeFileSync(
+    join(work, "persist.mjs"),
+    [
+      'import { readFileSync, writeFileSync } from "node:fs";',
+      "const [mode] = process.argv.slice(2);",
+      'const row = JSON.parse(readFileSync(0, "utf8"));',
+      'if (mode === "wrong") row.id = "incorrect";',
+      'if (mode !== "missing") writeFileSync("saved.json", JSON.stringify(row));',
+      'console.log("Saved");',
+      'if (mode === "nonzero") process.exitCode = 3;',
+    ].join("\n"),
+  );
+  const test = {
+    args: ["correct"],
+    stdin: '{"id":"A4"}',
+    exitCode: 0,
+    stdout: "Saved\n",
+    records: [{ path: "saved.json", json: { id: "A4" } }],
+  };
+  const run = (mode: string) =>
+    cliProbe(work, ["node", "persist.mjs"], { ...test, args: [mode] });
+  assert.equal(run("correct").pass, true);
+  const wrong = run("wrong");
+  assert.deepEqual(
+    [wrong.actual.exitCode, wrong.actual.stdout],
+    [0, "Saved\n"],
+  );
+  assert.deepEqual(wrong.actual.records[0].value, { id: "incorrect" });
+  assert.equal(wrong.pass, false);
+  const empty = run("missing");
+  assert.equal(empty.pass, false);
+  assert.equal(empty.actual.records[0].error, "file missing");
+  assert.equal(run("nonzero").pass, false);
 });

@@ -1,15 +1,35 @@
 import { createHash, randomUUID } from "node:crypto";
-import { mkdirSync, readFileSync, realpathSync, rmSync } from "node:fs";
+import {
+  existsSync,
+  mkdirSync,
+  readFileSync,
+  realpathSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import { basename, dirname, join, resolve, sep } from "node:path";
 import { Agent } from "./agent.ts";
 import { z } from "zod";
-import { checkout, git, makeRepo, readText } from "./git.ts";
-import { scrutinize, userTest, workFeature } from "./roles.ts";
-import { browserProbe } from "./sandbox.ts";
+import { checkout, git, gitRaw, makeRepo, readText, safePath } from "./git.ts";
+import { IncompleteWork, scrutinize, userTest, workFeature } from "./roles.ts";
+import { browserProbe, isolated } from "./sandbox.ts";
+import { validateCli } from "./cli-validation.ts";
+import {
+  approveScope,
+  decision,
+  handoffFindings,
+  reportFindings,
+  resolveFinding,
+  triage,
+  validateGate,
+  validationRole,
+  waitingReason,
+} from "./findings.ts";
 import { Store } from "./store.ts";
 import { observeFixture } from "./node-test.ts";
 import {
   assertionSchema,
+  cliAssertionSchema,
   contractSchema,
   currentReport,
   decompositionSchema,
@@ -33,6 +53,16 @@ export function initialize(
   config: string,
 ) {
   const project = projectSchema.parse(JSON.parse(readFileSync(config, "utf8")));
+  if (project.cliCases) {
+    if (!Object.keys(project.cliCases).length)
+      throw new Error("Specify at least one CLI case");
+    for (const test of Object.values(project.cliCases)) {
+      unique(
+        test.records.map((r) => r.path),
+        "CLI witness path",
+      );
+    }
+  }
   const fixtureModules = [
     ...new Set(
       [
@@ -129,12 +159,20 @@ async function draft(store: Store, m: Mission) {
     "Collaborate on the user's bounded goal. Define an independently observable contract before decomposing the work. Use supplied names and exact expected visible text.",
   );
   if (!m.contract.assertions.length) {
+    const witnessInstructions = m.project.cliCases
+      ? "For each supplied CLI case use its key as both id and evidenceCase. Cover its exit, output and stored records. Cases: " +
+        JSON.stringify(m.project.cliCases)
+      : "Use the requested IDs and EXACT visible text. Set afterReload to true only when persistence is requested.";
     const scope = await planner.ask(
-      "If an essential product decision is missing, return concise questions. If the brief is specific, return an empty questions array and draft behavioral assertions. Each outcome must describe a user's action and its observable result in a complete sentence. Use the requested IDs and EXACT visible text. Set afterReload to true only when persistence is requested. Do not decompose features yet.\n" +
+      "If an essential product decision is missing, return concise questions. If the brief is specific, return an empty questions array and draft behavioral assertions. Each outcome must describe a user's action and its observable result in a complete sentence. " +
+        witnessInstructions +
+        " Do not decompose features yet.\n" +
         m.brief,
       z.object({
         questions: z.array(z.string()),
-        assertions: z.array(assertionSchema),
+        assertions: z.array(
+          m.project.cliCases ? cliAssertionSchema : assertionSchema,
+        ),
       }),
     );
     if (scope.questions.length) {
@@ -150,15 +188,68 @@ async function draft(store: Store, m: Mission) {
     store.persist(m, "contract_drafted", m.contract);
   }
   const work = checkout(store.dir, m.head);
-  const preview = browserProbe(work, m.project.start, [], "", false);
+  const preview = m.project.cliCases
+    ? isolated(work, [
+        ...m.project.start,
+        ...(m.project.cliPreflightArgs ?? ["--help"]),
+      ])
+    : browserProbe(work, m.project.start, [], "", false);
+  if ("exitCode" in preview && preview.exitCode)
+    throw new Error("CLI preflight failed: " + preview.output);
   store.event("qa_preflight", {
     candidate: m.head,
     command: m.project.start,
-    page: preview.page,
+    observation: "page" in preview ? preview.page : preview.output,
   });
   const context = Object.fromEntries(
     m.project.contextFiles.map((p) => [p, readText(work, p)]),
   );
+  const allowed = [
+    ...m.project.productFiles,
+    ...m.project.contextFiles,
+    ...m.project.testFiles,
+    ...(m.project.discoveryRoots ?? []),
+  ];
+  const tree = git(work, "ls-tree", "-rzl", m.head, "--", ...allowed)
+    .split("\0")
+    .flatMap((entry) => {
+      const match = /^100(?:644|755) blob [0-9a-f]+\s+(\d+)\t([^\0]+)$/.exec(
+        entry,
+      );
+      if (
+        !match ||
+        Number(match[1]) > 32_000 ||
+        match[2].split("/").some((part) => part.startsWith("."))
+      )
+        return [];
+      return [match[2]];
+    })
+    .slice(0, 128);
+  let discovered: Record<string, string> = {};
+  if (tree.length) {
+    const scout = new Agent(
+      store,
+      m,
+      "orchestrator",
+      "Inspect the committed repository for the planner. Choose up to four relevant tracked files from the read-only inventory.",
+    );
+    const selected = await scout.ask(
+      JSON.stringify({ brief: m.brief, inventory: tree }),
+      z.object({ paths: z.array(z.enum(tree)).max(4) }),
+    );
+    discovered = Object.fromEntries(
+      [...new Set(selected.paths)].map((p) => [
+        p,
+        readText(work, p).slice(0, 5000),
+      ]),
+    );
+    store.event("repository_discovery", {
+      session: scout.id,
+      candidate: m.head,
+      inventory: tree,
+      read: Object.keys(discovered),
+    });
+  }
   const plan = await planner.ask(
     "Decompose this already written contract in the requested milestone order. Each feature gets a unique ID, an available skill, at least one existing assertion ID and only earlier feature IDs in dependsOn. Choose only the specific allowed files needed for that feature.\n" +
       JSON.stringify({
@@ -168,6 +259,7 @@ async function draft(store: Store, m: Mission) {
         availableProductFiles: m.project.productFiles,
         initialFileScopes: m.project.initialFileScopes,
         context,
+        discovered,
       }),
     decompositionSchema,
   );
@@ -215,7 +307,7 @@ function pending(m: Mission) {
   );
   return currentFeatures(m).filter((f) => !done.has(f.id));
 }
-async function runWorker(store: Store, m: Mission) {
+async function runWorker(store: Store, m: Mission, attempt: string) {
   const feature = pending(m)[0];
   if (!feature) throw new Error("No eligible feature");
   const completed = new Set(
@@ -225,14 +317,42 @@ async function runWorker(store: Store, m: Mission) {
   );
   if (!feature.dependsOn.every((d) => completed.has(d)))
     throw new Error("Feature preconditions are unsatisfied for " + feature.id);
-  const handoff = await workFeature(
-    store,
-    m,
-    checkout(store.dir, m.head),
-    feature,
-  );
+  let handoff;
+  const work = checkout(store.dir, m.head);
+  try {
+    handoff = await workFeature(store, m, work, feature, attempt);
+  } catch (error) {
+    if (!(error instanceof IncompleteWork)) throw error;
+    const attempted = [...feature.files, ...error.handoff.tests].filter((p) =>
+      existsSync(safePath(work, p)),
+    );
+    if (attempted.length) {
+      git(work, "add", "-N", "--", ...attempted);
+      const patch = gitRaw(
+        work,
+        "diff",
+        "--no-ext-diff",
+        "--binary",
+        "HEAD",
+        "--",
+        ...attempted,
+      );
+      if (patch) {
+        const path = "evidence/" + error.handoff.session + "/attempt.patch";
+        mkdirSync(dirname(join(store.dir, path)), { recursive: true });
+        writeFileSync(join(store.dir, path), patch);
+        error.handoff.patchEvidence = path;
+      }
+    }
+    handoffFindings(m, error.handoff, false);
+    m.stage = "triage";
+    m.triageReturn = "worker";
+    store.persist(m, "incomplete_handoff", error.handoff);
+    return;
+  }
   m.handoffs.push(handoff);
   m.head = handoff.candidate;
+  handoffFindings(m, handoff, true);
   if (!pending(m).length) m.stage = "scrutiny";
   store.prepare(m, handoff);
   recoverPrepared(store);
@@ -243,7 +363,7 @@ async function correct(store: Store, m: Mission) {
     throw new Error("Correction limit reached; operator decision required");
   const findings = [
     currentReport(m, "scrutiny"),
-    currentReport(m, "browser"),
+    currentReport(m, validationRole(m)),
   ].flatMap((r) => r?.results.filter((x) => x.verdict === "fail") || []);
   if (!findings.length) throw new Error("No actionable findings");
   const required = [...new Set(findings.map((x) => x.id))];
@@ -298,8 +418,26 @@ async function correct(store: Store, m: Mission) {
     fixFor: m.head,
     milestoneIndex: m.milestone,
   });
+  for (const f of m.findings ?? [])
+    if (
+      f.revision === m.revision &&
+      f.kind === "required" &&
+      required.includes(f.assertions[0]) &&
+      f.decisions.at(-1)?.action !== "verified"
+    )
+      decision(
+        f,
+        m,
+        "follow_up",
+        "Implement the corrective feature and re-run both validators.",
+        planner.id,
+        feature.id,
+      );
   m.stage = "worker";
-  store.persist(m, "corrective_feature", m.corrections.at(-1));
+  store.persist(m, "corrective_feature", {
+    ...m.corrections.at(-1),
+    revision: m.revision,
+  });
 }
 export async function step(store: Store, expectedVersion?: number) {
   return store.exclusive(async () => {
@@ -333,6 +471,7 @@ export async function step(store: Store, expectedVersion?: number) {
       stage: m.stage,
       candidate: m.head,
       revision: m.revision,
+      feature: m.stage === "worker" ? pending(m)[0]?.id : undefined,
     };
     store.event("dispatch_started", dispatch);
     const heartbeat = setInterval(
@@ -358,40 +497,27 @@ export async function step(store: Store, expectedVersion?: number) {
         ) !== m.head
       )
         throw new Error("Mission branch differs from the accepted commit");
-      if (m.stage === "worker") await runWorker(store, m);
+      if (m.stage === "worker") await runWorker(store, m, dispatch.id);
       else if (m.stage === "correct") await correct(store, m);
+      else if (m.stage === "triage") await triage(store, m);
       else {
         const role = m.stage,
           work = checkout(store.dir, m.head);
         const report =
           role === "scrutiny"
             ? await scrutinize(store, m, work)
-            : await userTest(store, m, work);
+            : role === "cli"
+              ? validateCli(store, m, work)
+              : await userTest(store, m, work);
         const ids = dueAssertions(m).map((a) => a.id);
         validateResults(ids, report.results);
         m.reports.push(report);
+        reportFindings(m, report);
         if (report.results.some((r) => r.verdict === "inconclusive"))
           m.blocked =
             "Validation was inconclusive. Inspect the assertion observations and resume after resolving the blocker.";
-        else if (role === "scrutiny") m.stage = "browser";
-        else {
-          const scrutiny = currentReport(m, "scrutiny");
-          if (!scrutiny)
-            throw new Error("Missing scrutiny for this candidate and contract");
-          validateResults(ids, scrutiny.results);
-          if (
-            [...scrutiny.results, ...report.results].some(
-              (r) => r.verdict !== "pass",
-            )
-          )
-            m.stage = "correct";
-          else if (m.milestone + 1 === m.milestones.length)
-            m.stage = "complete";
-          else {
-            m.milestone++;
-            m.stage = "worker";
-          }
-        }
+        else if (role === "scrutiny") m.stage = validationRole(m);
+        else validateGate(m);
         store.persist(m, "validation", report);
       }
       return store.read();
@@ -444,14 +570,17 @@ export async function control(store: Store, action: string, args: string[]) {
       )
         throw new Error("Specify the exact pending proposal revision");
       m.approved = m.revision;
+      approveScope(m);
       m.stage = "worker";
     } else if (action === "resume") {
       store.db.prepare("DELETE FROM signal WHERE name='pause'").run();
       m.paused = false;
-      m.blocked = null;
+      m.blocked = waitingReason(m);
+    } else if (action === "resolve") {
+      resolveFinding(m, args[0], args[1], args.slice(2).join(" "));
     } else if (action === "revalidate") {
       if (
-        !["scrutiny", "browser", "correct"].includes(m.stage) ||
+        !["scrutiny", "browser", "cli", "correct"].includes(m.stage) ||
         !args.join(" ").trim()
       )
         throw new Error(
@@ -490,6 +619,7 @@ export async function control(store: Store, action: string, args: string[]) {
       m.milestones = [];
       m.milestone = 0;
       m.corrections = [];
+      delete m.triageReturn;
       m.blocked = null;
     } else if (action === "model") {
       const [role, model, effort] = args;
@@ -505,6 +635,10 @@ export async function control(store: Store, action: string, args: string[]) {
       stage: m.stage,
       revision: m.revision,
       args: action === "revise" ? [] : args,
+      feature:
+        action === "resolve"
+          ? m.corrections.find((f) => f.findingId === args[0])
+          : undefined,
     });
     return m;
   });

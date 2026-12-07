@@ -26,6 +26,13 @@ import {
 import type { Store } from "./store.ts";
 
 const edit = z.object({ path: z.string(), content: z.string().min(1) });
+export class IncompleteWork extends Error {
+  handoff: Handoff;
+  constructor(handoff: Handoff) {
+    super(handoff.remaining.join(", ") || handoff.completed);
+    this.handoff = handoff;
+  }
+}
 const edits = z.object({
   expectedBehavior: z.string().min(1),
   files: z.array(edit).min(1).max(6),
@@ -81,6 +88,7 @@ export async function workFeature(
   m: Mission,
   work: string,
   feature: Feature,
+  attempt: string,
 ): Promise<Handoff> {
   const p = m.project;
   const fixture = featureTestFixture(feature, p);
@@ -111,6 +119,11 @@ export async function workFeature(
     operatorGuidance: operatorNote(store, m, "resume"),
     observedExamples: observed,
     feature,
+    previousDecisions: (m.findings ?? []).filter(
+      (f) =>
+        f.revision === m.revision &&
+        (f.feature === feature.id || f.id === feature.findingId),
+    ),
     contract: m.contract,
     files: existing,
     priorWork: m.handoffs.slice(-3).map((h) => ({
@@ -120,7 +133,12 @@ export async function workFeature(
     })),
     findings: feature.fixFor
       ? m.reports
-          .filter((r) => r.candidate === feature.fixFor)
+          .filter(
+            (r) =>
+              r.candidate === feature.fixFor &&
+              r.revision === m.revision &&
+              r.milestone === m.milestone,
+          )
           .flatMap((r) => r.results.filter((x) => x.verdict !== "pass"))
       : [],
   };
@@ -140,6 +158,26 @@ export async function workFeature(
     );
   let red;
   let testPath = "";
+  const commands = [baseline];
+  function incomplete(reason: string): never {
+    throw new IncompleteWork({
+      outcome: "failure",
+      completed: "The worker did not complete the feature.",
+      remaining: [reason],
+      issues: [],
+      skillFeedback: { followed: false, deviations: [], suggestions: [] },
+      mission: m.id,
+      feature,
+      milestone: m.milestone,
+      revision: m.revision,
+      base: m.head,
+      candidate: m.head,
+      session: agent.id,
+      attempt,
+      commands,
+      tests: testPath ? [testPath] : [],
+    });
+  }
   let expected: Record<string, string | number | boolean> = {};
   const unusedTestFiles = p.testFiles.filter((path) => !existing[path]);
   const writableTests = unusedTestFiles.length ? unusedTestFiles : p.testFiles;
@@ -182,6 +220,7 @@ export async function workFeature(
     writeText(work, test.path, content);
     testPath = test.path;
     red = check();
+    commands.push(red);
     if (red.exitCode !== 0 && red.output.includes("ERR_ASSERTION")) break;
     testPrompt =
       "Correct the same test file. It must run and fail an assertion. " +
@@ -190,8 +229,7 @@ export async function workFeature(
       red.output.slice(-1800);
   }
   if (!red || red.exitCode === 0 || !red.output.includes("ERR_ASSERTION"))
-    throw new Error("Worker could not demonstrate a failing assertion");
-  const commands = [baseline, red];
+    incomplete("Worker could not demonstrate a failing assertion");
   const examples = observed?.map((row) => ({
     ...row,
     expected: expected[row.field],
@@ -238,7 +276,7 @@ export async function workFeature(
       });
   }
   if (commands.at(-1)!.exitCode)
-    throw new Error(
+    incomplete(
       "Worker tests still fail: " + commands.at(-1)!.output.slice(-1000),
     );
   const summary = await agent.ask(
@@ -250,15 +288,19 @@ export async function workFeature(
     summary.remaining.length ||
     summary.issues.some((x) => x.severity === "blocking")
   ) {
-    store.event("incomplete_handoff", {
-      session: agent.id,
-      feature: feature.id,
+    throw new IncompleteWork({
       ...summary,
+      mission: m.id,
+      feature,
+      milestone: m.milestone,
+      revision: m.revision,
+      base: m.head,
+      candidate: m.head,
+      session: agent.id,
+      attempt,
+      commands,
+      tests: [testPath],
     });
-    throw new Error(
-      "Worker returned unfinished work: " +
-        (summary.remaining.join(", ") || summary.completed),
-    );
   }
   git(
     work,
@@ -282,6 +324,7 @@ export async function workFeature(
     base: m.head,
     candidate: git(work, "rev-parse", "HEAD"),
     session: agent.id,
+    attempt,
     commands,
     tests: [testPath],
   };
@@ -294,6 +337,7 @@ export async function scrutinize(
   const due = dueAssertions(m),
     check = isolated(work, m.project.check);
   const session = randomUUID();
+  const notes: NonNullable<Report["notes"]> = [];
   store.event("scrutiny_check", { session, candidate: m.head, ...check });
   const outcomes: Result[] = due.map((a) => ({
     id: a.id,
@@ -311,7 +355,7 @@ export async function scrutinize(
       store,
       m,
       "scrutiny",
-      "Independently review the feature and the cumulative change on the current candidate. A defect requires concrete code evidence that the product behaves incorrectly. Include the affected file and input. Record suggestions for additional tests in coverageNotes. An independent browser validator exercises end-user flows including reloads. The worker suite need not duplicate that validator. Historical issues fixed later are resolved.",
+      "Independently review the feature and the cumulative change on the current candidate. A defect requires concrete code evidence that the product behaves incorrectly. Include the affected file and input. Record suggestions for additional tests in coverageNotes. An independent black-box validator exercises end-user flows. The worker suite need not duplicate that validator. Historical issues fixed later are resolved.",
     );
     const review = await reviewer.ask(
       JSON.stringify({
@@ -344,6 +388,13 @@ export async function scrutinize(
       out.verdict = "fail";
       out.observed += ". " + defect.finding;
     }
+    for (const text of review.coverageNotes.filter((s) => s.trim()))
+      notes.push({
+        feature: h.feature.id,
+        assertions: h.feature.fulfills,
+        session: reviewer.id,
+        text,
+      });
     store.event("feature_review", {
       session,
       reviewer: reviewer.id,
@@ -353,6 +404,7 @@ export async function scrutinize(
   }
   return {
     role: "scrutiny",
+    notes,
     session,
     revision: m.revision,
     candidate: m.head,
@@ -395,6 +447,8 @@ export async function userTest(
   const results: Result[] = [];
   for (const test of plan.cases) {
     const a = due.find((a) => a.id === test.id)!;
+    if (!a.visibleText || typeof a.afterReload !== "boolean")
+      throw new Error("Missing browser witness for " + a.id);
     let steps = test.steps;
     let result = browserProbe(
       work,

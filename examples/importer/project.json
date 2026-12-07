@@ -1,0 +1,114 @@
+{
+  "productFiles": [
+    "record.mjs",
+    "batch.mjs",
+    "storage.mjs"
+  ],
+  "initialFileScopes": {
+    "SINGLE": [
+      "record.mjs"
+    ],
+    "BATCH": [
+      "batch.mjs"
+    ]
+  },
+  "initialTestFixtures": {
+    "SINGLE": {
+      "module": "fixtures/single.mjs",
+      "observations": {
+        "savedId": "string",
+        "savedName": "string"
+      }
+    },
+    "BATCH": {
+      "module": "fixtures/batch.mjs",
+      "observations": {
+        "enabled": "boolean",
+        "count": "number",
+        "firstId": "string",
+        "lastName": "string"
+      }
+    }
+  },
+  "correctiveTestFixtures": {
+    "SINGLE": {
+      "module": "fixtures/storage.mjs",
+      "observations": {
+        "singleId": "string",
+        "lastId": "string"
+      }
+    }
+  },
+  "testFiles": [
+    "test/record.test.mjs",
+    "test/batch.test.mjs",
+    "test/storage.test.mjs"
+  ],
+  "contextFiles": [
+    "GUIDE.md",
+    "test/starter.test.mjs"
+  ],
+  "skills": {
+    "records": "skills/records.md"
+  },
+  "check": [
+    "node",
+    "--test"
+  ],
+  "start": [
+    "node",
+    "/app/import.mjs"
+  ],
+  "userGuide": "From an empty working directory run --one ID NAME or --batch with JSON input and inspect records.json afterwards.",
+  "cliCases": {
+    "SINGLE": {
+      "args": [
+        "--one",
+        "R-17",
+        "Fern Lake"
+      ],
+      "stdin": "",
+      "exitCode": 0,
+      "stdout": "Imported 1\n",
+      "records": [
+        {
+          "path": "records.json",
+          "json": [
+            {
+              "id": "R-17",
+              "name": "Fern Lake"
+            }
+          ]
+        }
+      ]
+    },
+    "BATCH": {
+      "args": [
+        "--batch"
+      ],
+      "stdin": "[{\"id\":\"R-17\",\"name\":\"Fern Lake\"},{\"id\":\"R-29\",\"name\":\"Iris Hill\"}]",
+      "exitCode": 0,
+      "stdout": "Imported 2\n",
+      "records": [
+        {
+          "path": "records.json",
+          "json": [
+            {
+              "id": "R-17",
+              "name": "Fern Lake"
+            },
+            {
+              "id": "R-29",
+              "name": "Iris Hill"
+            }
+          ]
+        }
+      ]
+    }
+  },
+  "maxCorrections": 3,
+  "discoveryRoots": [
+    "import.mjs",
+    "fixtures"
+  ]
+}

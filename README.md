@@ -1,6 +1,6 @@
 # TaskGraph Missions
 
-TaskGraph Missions is a local harness for building and testing Node.js web apps. You approve a contract describing what a user should see and a plan for delivering it. Fresh model sessions implement the features. The runner owns Git, runs the tests and checks the app in Chromium before it advances a milestone. [Run the booking test](#run-the-booking-test) · [Run a mission](#run-a-mission) · [Rewrite plan](plans/taskgraph-factory-clean-rewrite.md)
+TaskGraph Missions builds and tests local Node.js web apps and command-line tools. You approve a contract describing observable behavior and a plan for delivering it. Fresh model sessions implement the features. Before advancing each milestone, the runner checks the accepted Git commit through the user interface named in the contract. [Booking demo](#run-the-booking-test) · [Importer demo](#run-the-importer-test) · [Mission Control](#mission-control) · [Rewrite plan](plans/taskgraph-factory-clean-rewrite.md)
 
 ## How a mission runs
 
@@ -9,7 +9,7 @@ The orchestrator turns the brief into observable assertions and groups the featu
 ```mermaid
 flowchart TD
     accTitle: Mission lifecycle
-    accDescr: After the operator approves a plan, workers implement one feature at a time. Scrutiny and Chromium check each milestone. Passing advances the mission. A failure triggers a correction and fresh validation. An inconclusive check waits for resolution.
+    accDescr: After approval, workers implement one feature at a time. Scrutiny and an independent browser or CLI check validate each milestone. A failure triggers a correction and fresh validation. An inconclusive check waits for resolution.
     subgraph plan["Plan the mission"]
         direction LR
         draft["Orchestrator drafts<br/>contract and milestones"] --> approve["Operator approves<br/>the revision"]
@@ -18,7 +18,7 @@ flowchart TD
     work -->|Milestone ready| checks
     subgraph checks["Validate the candidate commit"]
         direction LR
-        scrutiny["Scrutiny reruns tests<br/>and reviews diffs"] --> browser["Chromium exercises<br/>user flows"]
+        scrutiny["Scrutiny reruns tests<br/>and reviews diffs"] --> browser["Browser or CLI exercises<br/>approved user flows"]
     end
     checks -->|Both pass| advance["Start next milestone<br/>or complete mission"]
     checks -->|Failed assertion| fix["Assign a correction<br/>and repeat both checks"]
@@ -29,6 +29,7 @@ Both validators check the same candidate commit and approved revision. Each chec
 
 - **Scrutiny** reruns the project suite. A fresh reviewer inspects each feature in the milestone alongside its handoff and the cumulative diff from the mission's starting commit.
 - **Browser validation** gives a separate session the assertions, user guide and rendered controls. It chooses actions for each assertion. Chromium runs them against a fresh app, checks the exact visible text after any required reload and saves a screenshot.
+- **CLI validation** runs each approved command in a fresh writable directory inside the sandbox. It supplies the specified arguments and stdin, captures the exit code and stdout, then opens the output files and compares the parsed JSON. Each assertion gets a JSON evidence file.
 
 The orchestrator groups the failed assertion IDs into one corrective feature tied to the failing commit. A fresh worker takes that assignment. An unavailable browser or an inconclusive observation blocks the current stage. `control DIR` shows the reason. After resolving it, use `resume DIR` followed by `run DIR` to retry. [Mission stages](src/mission.ts) · [Workers and validators](src/roles.ts)
 
@@ -57,6 +58,8 @@ sequenceDiagram
 ```
 
 `DIR/repo.git` holds the mission branch. `DIR/mission.sqlite` stores the revision, handoffs, validation reports and event log. Browser reports link to screenshots under `DIR/evidence/`.
+
+An incomplete handoff records the attempted patch, checks and remaining work. Its first retry starts at the accepted commit. Repeated failure asks the operator for a decision. Worker suggestions can become scoped follow-ups. The runner records a reason whenever it dismisses an advisory. Additional coverage suggested by scrutiny can be deferred once both validators have passed the named assertions. A required failure stays open until fresh evidence passes both checks or the operator approves a revision removing that assertion.
 
 After an interruption, run `npm run mission -- run DIR` again. The runner reconciles any prepared handoff with the Git branch before dispatching the saved stage. If it stops just after accepting the milestone's last feature, its next dispatch starts scrutiny on that commit. [Recovery logic](src/mission.ts) · [SQLite store](src/store.ts)
 
@@ -103,7 +106,7 @@ llama-server -m /path/to/model.gguf --alias booking-qwen --host 127.0.0.1 --port
 
 ## Run a mission
 
-Configure the local tools and model endpoint, then choose a new private mission directory outside a trusted, credential-free local Git project. Supply a brief and a project manifest listing editable source and test files, project instructions, skills, the Node test command, and a scriptable web app. The app must listen on `127.0.0.1:$PORT`. [Live setup](#run-with-fresh-model-sessions) · [Booking brief](examples/booking/brief.md) · [Booking manifest](examples/booking/project.json)
+Configure the local tools and model endpoint, then choose a new private mission directory outside a trusted, credential-free local Git project. Supply a brief and a project manifest listing editable source and test files, project instructions, skills, the Node test command, and a start command. Web apps listen on `127.0.0.1:$PORT`. CLI projects declare `cliCases`, keyed by approved assertion ID. Each case names arguments, stdin, expected exit code, exact stdout and any JSON files to inspect. [Live setup](#run-with-fresh-model-sessions) · [Booking manifest](examples/booking/project.json) · [Importer manifest](examples/importer/project.json)
 
 The optional `initialFileScopes` field sets the source files each initial assertion may change. Corrective work can use the broader approved source list. `maxModelCalls` caps requests across the mission, and `maxCorrections` caps corrective features per milestone.
 
@@ -119,15 +122,32 @@ npm run mission -- approve /tmp/my-mission PROPOSAL_DIGEST
 npm run mission -- run /tmp/my-mission
 ```
 
-- Planning starts the fixture and reads its initial screen in Chromium. `answer DIR "…"` records a requested clarification. Use `step DIR` to draft or continue the plan. `decline DIR REVISION` records a rejected proposal. `revise DIR NEW_BRIEF.md` returns the mission to planning and requires fresh approval.
+- Planning opens the browser fixture or runs the CLI preflight. The default CLI preflight uses `--help` and the manifest can supply `cliPreflightArgs`. The planner selects tracked files from the manifest and optional read-only `discoveryRoots`. The event log records its inventory, selection and commit. `answer DIR "…"` records a requested clarification. Use `step DIR` to continue planning. `decline DIR REVISION` rejects a proposal. `revise DIR NEW_BRIEF.md` returns to planning and requires fresh approval.
 - `step DIR [VERSION]` dispatches one role. An optional snapshot version makes a redelivered dispatch idempotent. `pause DIR` requests a stop at the next durable boundary. `resume DIR` clears a pause or blocker, then `run DIR` continues pending work. Exit status 2 reports a blocked run.
 - `resume DIR "guidance"` supplies a note to a retrying worker on the same approved revision and candidate. Its file permissions and tests still apply.
 - `revalidate DIR "reason"` requests fresh scrutiny and browser sessions on the current candidate. Mission history retains the earlier verdicts and the operator's reason.
 - `status DIR` outputs the machine-readable mission. `control DIR` shows operator progress. `events DIR` includes timestamped model sessions, observed commands, review findings and usage reported by the provider. `model DIR ROLE MODEL [EFFORT]` changes a future dispatch. The roles are `orchestrator`, `worker`, `scrutiny` and `browser`. Role-specific `TASKGRAPH_<ROLE>_MODEL_URL`, `_MODEL` and `_MODEL_KEY` override the shared adapter settings.
 - Inspect the returned `mission/…` branch with `git --git-dir=DIR/repo.git log --oneline --all`. The runner reads the original repository at setup and writes mission commits to its private clone.
 
-## Scope of this first implementation
+## Run the importer test
 
-The coding adapter supports Node's test runner. Browser contracts support labelled form inputs, button clicks, reloads and exact visible text. The booking fixture exercises all four.
+With the model endpoint configured, `npm run test:importer:unattended` creates a fresh Git repository, approves the proposal and runs the mission by ID. The importer has separate single-record and batch commands. The test requires independent evidence that adding batch support made the single-record command print `Imported 1` and exit zero while saving the wrong ID. Completion requires a corrective commit and passing evidence for both commands. [Brief](examples/importer/brief.md) · [Live acceptance test](tests/importer.e2e.test.ts)
+
+## Mission Control
+
+```sh
+npm run mission -- list
+npm run mission -- watch MISSION_ID --after 120
+npm run mission -- review MISSION_ID --assertion SINGLE
+npm run mission -- review MISSION_ID --export /tmp/importer-review
+```
+
+Every command that opens a mission accepts its ID or directory. Open an older mission by directory once to register its ID. The local registry uses `TASKGRAPH_HOME`, defaulting to the TaskGraph directory under `XDG_STATE_HOME` or `~/.local/state`. Watch streams JSON events until completion. Use `--once` for the current events and `--after` with the last sequence number to reconnect.
+
+Review traces an assertion from its approved revision through worker attempts, corrective commits, findings, decisions and evidence. Export writes the review, event log, evidence files and a Git bundle into a new directory. To answer a pending finding, use `resolve ID FINDING retry|follow_up|dismiss "reason"`, then `run ID`. An unfinished feature accepts a retry. An advisory accepts a scoped follow-up or a reasoned dismissal.
+
+## Current scope
+
+The coding adapter supports Node's test runner. Browser contracts support labelled form inputs, button clicks, reloads and exact visible text. CLI contracts support process results and persisted JSON. Each mission owns one local Git repository.
 
 `npm run typecheck` checks TypeScript. `npm test` runs the fast tests for the runner's gates and recovery boundaries. The previous TaskGraph runtime is on `main`. Historical plans, task evidence and SQL are retained for reference.

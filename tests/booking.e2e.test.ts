@@ -12,6 +12,7 @@ import { dirname, join, resolve } from "node:path";
 import { test } from "node:test";
 import { Store } from "../src/store.ts";
 import type { Mission } from "../src/types.ts";
+import type { missionReview } from "../src/review.ts";
 
 const root = resolve(import.meta.dirname, "..");
 const live = process.env.TASKGRAPH_LIVE === "1";
@@ -347,7 +348,10 @@ test(
           e.data.candidate === failed.candidate &&
           e.data.revision === state.approved,
       )?.data.examples;
-      assert.ok(Array.isArray(examples), "missing executed corrective examples");
+      assert.ok(
+        Array.isArray(examples),
+        "missing executed corrective examples",
+      );
       assert.deepEqual(
         examples.find((e) => e.field === "afterBooking"),
         {
@@ -367,6 +371,7 @@ test(
         "pause_requested",
         "paused",
         "resume",
+        "resolve",
         "revalidate",
       ]);
       const controls = afterApproval.filter((e) => operatorKinds.has(e.kind));
@@ -377,6 +382,61 @@ test(
       );
       assert.deepEqual(controls, [], "post-approval operator actions");
       assert.deepEqual(blockers, [], "blocked or interrupted dispatches");
+      const inspect = (...args: string[]) =>
+        execFileSync(process.execPath, [join(root, "src/cli.ts"), ...args], {
+          encoding: "utf8",
+          maxBuffer: 16 * 1024 * 1024,
+        });
+      assert.ok(
+        JSON.parse(inspect("list")).some((row: Mission) => row.id === state.id),
+      );
+      const trace: ReturnType<typeof missionReview> = JSON.parse(
+        inspect("review", state.id, "--assertion", confirmation),
+      );
+      const item = trace.traces[0];
+      const finding = item.findings.find(
+        (f) =>
+          f.kind === "required" &&
+          f.origins.some(
+            (o) => o.candidate === failed.candidate && o.source === "browser",
+          ),
+      );
+      assert.ok(finding);
+      assert.ok(
+        finding.decisions.some(
+          (d) =>
+            d.feature === correction.feature.id && d.action === "follow_up",
+        ),
+      );
+      const verified = finding.decisions.at(-1)!;
+      assert.equal(verified.action, "verified");
+      assert.equal(verified.candidate, state.head);
+      assert.deepEqual(
+        verified.validationSessions?.sort(),
+        item.validation
+          .filter((v) => v.candidate === state.head)
+          .map((v) => v.session)
+          .sort(),
+      );
+      assert.ok(
+        item.attempts.some(
+          (attempt) => attempt.candidate === correction.candidate,
+        ),
+      );
+      assert.ok(
+        state.findings!.every(
+          (f) =>
+            f.decisions.length && f.decisions.every((d) => d.reason.trim()),
+        ),
+      );
+      const tail = inspect(
+        "watch",
+        state.id,
+        "--after",
+        String(history.at(-2)!.seq),
+        "--once",
+      );
+      assert.equal(JSON.parse(tail).seq, history.at(-1)!.seq);
       writeFileSync(
         join(home, "unattended.json"),
         JSON.stringify(

@@ -68,6 +68,19 @@ export function controlView(m: Mission, events: ReturnType<Store["events"]>) {
         report.results.map((v) => v.id + "=" + v.verdict).join(", "),
     );
   }
+  for (const f of m.findings ?? []) {
+    if (f.revision !== m.revision) continue;
+    const d = f.decisions.at(-1);
+    lines.push(
+      f.id +
+        "  " +
+        f.kind +
+        "  " +
+        f.assertions.join(", ") +
+        "  " +
+        (d ? d.action + " — " + d.reason : "awaiting decision"),
+    );
+  }
   const sessions = events.filter((e) => e.kind === "session_started");
   for (const session of sessions) {
     const replies = events.filter(

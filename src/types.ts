@@ -18,17 +18,30 @@ const testFixtureSchema = z
   })
   .strict();
 export type TestFixture = z.infer<typeof testFixtureSchema>;
+const cliCaseSchema = z
+  .object({
+    args: z.array(z.string()),
+    stdin: z.string(),
+    exitCode: z.number().int(),
+    stdout: z.string(),
+    records: z.array(z.object({ path, json: z.json() })),
+  })
+  .strict();
+export type CliCase = z.infer<typeof cliCaseSchema>;
 export const projectSchema = z
   .object({
     productFiles: z.array(path).min(1),
     testFiles: z.array(path).min(1),
     contextFiles: z.array(path),
+    discoveryRoots: z.array(path).max(32).optional(),
     initialFileScopes: z.record(id, z.array(path).min(1)).optional(),
     initialTestFixtures: z.record(id, testFixtureSchema).optional(),
     correctiveTestFixtures: z.record(id, testFixtureSchema).optional(),
     skills: z.record(id, path),
     check: z.array(text).min(1),
     start: z.array(text).min(1),
+    cliCases: z.record(id, cliCaseSchema).optional(),
+    cliPreflightArgs: z.array(z.string()).optional(),
     userGuide: text,
     maxCorrections: z.number().int().min(0).max(20),
     maxModelCalls: z.number().int().min(1).max(1000).default(80),
@@ -41,10 +54,23 @@ export const assertionSchema = z.object({
   visibleText: text,
   afterReload: z.boolean(),
 });
+export const cliAssertionSchema = assertionSchema
+  .omit({ visibleText: true, afterReload: true })
+  .extend({ evidenceCase: id });
 export const contractSchema = z.object({
-  assertions: z.array(assertionSchema).min(1).max(30),
+  assertions: z
+    .array(z.union([cliAssertionSchema, assertionSchema]))
+    .min(1)
+    .max(30),
 });
-export type Contract = z.infer<typeof contractSchema>;
+export type Assertion = {
+  id: string;
+  outcome: string;
+  visibleText?: string;
+  afterReload?: boolean;
+  evidenceCase?: string;
+};
+export type Contract = { assertions: Assertion[] };
 export const featureSchema = z.object({
   id,
   description: text,
@@ -58,11 +84,13 @@ export const featureSchema = z.object({
 export type Feature = z.infer<typeof featureSchema> & {
   fixFor?: string;
   milestoneIndex?: number;
+  findingId?: string;
 };
 export function featureTestFixture(
-  feature: Pick<Feature, "fulfills" | "fixFor">,
+  feature: Pick<Feature, "fulfills" | "fixFor" | "findingId">,
   project: Project,
 ) {
+  if (feature.findingId) return;
   const [id] = feature.fulfills;
   const fixtures = feature.fixFor
     ? project.correctiveTestFixtures
@@ -109,6 +137,8 @@ export type Handoff = z.infer<typeof handoffSchema> & {
   milestone: number;
   revision: string;
   session: string;
+  attempt?: string;
+  patchEvidence?: string;
   base: string;
   candidate: string;
   commands: CommandResult[];
@@ -121,12 +151,49 @@ export type Result = {
   evidence?: string;
 };
 export type Report = {
-  role: "browser" | "scrutiny";
+  role: "browser" | "cli" | "scrutiny";
   session: string;
   revision: string;
   candidate: string;
   milestone: number;
   results: Result[];
+  notes?: {
+    feature: string;
+    assertions: string[];
+    session: string;
+    text: string;
+  }[];
+};
+export type Finding = {
+  id: string;
+  revision: string;
+  milestone: number;
+  candidate: string;
+  feature?: string;
+  assertions: string[];
+  kind: "unfinished" | "required" | "advisory";
+  text: string;
+  origins: {
+    source: string;
+    session: string;
+    candidate: string;
+    severity?: "non_blocking" | "suggestion" | "blocking";
+  }[];
+  decisions: {
+    action:
+      | "retry"
+      | "follow_up"
+      | "ask"
+      | "dismiss"
+      | "verified"
+      | "supersede";
+    reason: string;
+    by: string;
+    candidate: string;
+    feature?: string;
+    at?: string;
+    validationSessions?: string[];
+  }[];
 };
 export type Stage =
   | "draft"
@@ -134,6 +201,8 @@ export type Stage =
   | "worker"
   | "scrutiny"
   | "browser"
+  | "cli"
+  | "triage"
   | "correct"
   | "complete";
 export interface Mission {
@@ -156,6 +225,8 @@ export interface Mission {
   corrections: Feature[];
   handoffs: Handoff[];
   reports: Report[];
+  findings?: Finding[];
+  triageReturn?: "worker" | "validated";
   models: Partial<Record<Role, { model: string; effort?: string }>>;
 }
 export function unique(values: string[], description: string) {
@@ -175,6 +246,24 @@ export function validatePlan(
   project: Project,
 ) {
   const assertions = new Set(contract.assertions.map((a) => a.id));
+  if (project.cliCases) {
+    const cases = Object.keys(project.cliCases);
+    if (
+      contract.assertions.length !== cases.length ||
+      contract.assertions.some(
+        (a) =>
+          a.evidenceCase !== a.id || !Object.hasOwn(project.cliCases!, a.id),
+      )
+    )
+      throw new Error(
+        "Every CLI assertion must identify its approved evidence case",
+      );
+  } else if (
+    contract.assertions.some(
+      (a) => !a.visibleText || typeof a.afterReload !== "boolean",
+    )
+  )
+    throw new Error("Every browser assertion needs a visible witness");
   unique(
     contract.assertions.map((a) => a.id),
     "assertion ID",

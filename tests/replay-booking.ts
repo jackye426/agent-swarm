@@ -57,7 +57,7 @@ try {
     assert.equal(check.exitCode, 0, check.output);
     for (const result of report.results) {
       const requirement = assertions.find((a) => a.id === result.id);
-      assert.ok(requirement);
+      assert.ok(requirement && "visibleText" in requirement);
       const { steps }: { steps: BrowserAction[] } = JSON.parse(result.observed);
       assert.ok(Array.isArray(steps) && steps.length);
       const seen = browserProbe(
