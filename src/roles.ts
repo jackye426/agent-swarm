@@ -1,0 +1,383 @@
+import { z } from "zod";
+import { randomUUID } from "node:crypto";
+import { mkdirSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { Agent } from "./agent.ts";
+import { git, readText, writeText } from "./git.ts";
+import { appendNodeTest, nodeTestSchema } from "./node-test.ts";
+import { browserProbe, isolated } from "./sandbox.ts";
+import {
+  dueAssertions,
+  handoffSchema,
+  validateResults,
+  type Feature,
+  type Handoff,
+  type Mission,
+  type Report,
+  type Result,
+} from "./types.ts";
+import type { Store } from "./store.ts";
+
+const edit = z.object({ path: z.string(), content: z.string().min(1) });
+const edits = z.object({
+  expectedBehavior: z.string().min(1),
+  files: z.array(edit).min(1).max(6),
+});
+const actions = z.object({
+  id: z.string(),
+  steps: z
+    .array(
+      z.object({
+        action: z.enum(["fill", "click", "reload"]),
+        target: z.string(),
+        value: z.string(),
+      }),
+    )
+    .min(1)
+    .max(12),
+});
+function files(work: string, paths: string[]) {
+  return Object.fromEntries(
+    paths.map((path) => [path, readText(work, path, true)]),
+  );
+}
+function apply(
+  work: string,
+  allowed: string[],
+  changes: z.infer<typeof edit>[],
+) {
+  if (
+    changes.some((x) => !allowed.includes(x.path)) ||
+    new Set(changes.map((x) => x.path)).size !== changes.length
+  )
+    throw new Error("Agent proposed an edit outside its approved file list");
+  for (const change of changes) writeText(work, change.path, change.content);
+}
+export async function workFeature(
+  store: Store,
+  m: Mission,
+  work: string,
+  feature: Feature,
+): Promise<Handoff> {
+  const p = m.project;
+  const agent = new Agent(
+    store,
+    m,
+    "worker",
+    "Implement only your assigned feature using the provided file and check tools. Write tests first. Treat previously passing behaviors as obligations.",
+  );
+  const existing = files(work, [
+    ...feature.files,
+    ...p.testFiles,
+    ...p.contextFiles,
+    p.skills[feature.skill],
+  ]);
+  const data = {
+    feature,
+    contract: m.contract,
+    files: existing,
+    priorWork: m.handoffs.slice(-3).map((h) => ({
+      completed: h.completed,
+      issues: h.issues,
+      skillFeedback: h.skillFeedback,
+    })),
+    findings: feature.fixFor
+      ? m.reports
+          .filter((r) => r.candidate === feature.fixFor)
+          .flatMap((r) => r.results.filter((x) => x.verdict !== "pass"))
+      : [],
+  };
+  const check = () => {
+    const result = isolated(work, p.check);
+    store.event("worker_check", {
+      session: agent.id,
+      feature: feature.id,
+      ...result,
+    });
+    return result;
+  };
+  const baseline = check();
+  if (baseline.exitCode !== 0)
+    throw new Error(
+      "Worker baseline check failed: " + baseline.output.slice(-600),
+    );
+  let red;
+  let testPath = "";
+  const unusedTestFiles = p.testFiles.filter((path) => !existing[path]);
+  const writableTests = unusedTestFiles.length ? unusedTestFiles : p.testFiles;
+  const schema = nodeTestSchema(writableTests, feature.files);
+  const testInstructions =
+    "Choose real named exports. Supply JavaScript expressions for setup variables, the actual value and the expected value. String literal expressions need JavaScript quotes, for example \"'saved'\". Each setup expression becomes a const initializer. For example, create items with the expression [], then use a call such as add(items, 2) as the actual expression and 2 as its expected expression. The runner emits Node imports and native strict assertions.";
+  let testPrompt =
+    "Design ONE focused failing regression test for your assignment. " +
+    testInstructions +
+    "\n" +
+    JSON.stringify(data);
+  for (let i = 0; i < 3; i++) {
+    const test = await agent.ask(testPrompt, schema);
+    if (testPath && testPath !== test.path)
+      throw new Error("Test revision changed its path");
+    writeText(work, test.path, appendNodeTest(existing[test.path], test));
+    testPath = test.path;
+    red = check();
+    if (red.exitCode !== 0 && red.output.includes("ERR_ASSERTION")) break;
+    testPrompt =
+      "Correct the same test file. It must run and fail an assertion. " +
+      testInstructions +
+      " Last result: " +
+      red.output.slice(-1800);
+  }
+  if (!red || red.exitCode === 0 || !red.output.includes("ERR_ASSERTION"))
+    throw new Error("Worker could not demonstrate a failing assertion");
+  const commands = [baseline, red];
+  const checks = files(work, [
+    ...p.testFiles,
+    ...p.contextFiles.filter((path) => /\.(test|spec)\.[^/]+$/.test(path)),
+  ]);
+  let prompt =
+    "Implement the smallest change that passes both the new assertion and all earlier tests. In expectedBehavior, summarize what happens on the existing and new example inputs. Preserve input-dependent values and existing behavior outside the failing case. Return complete changed product files. " +
+    JSON.stringify({
+      acceptedSource: files(work, feature.files),
+      tests: checks,
+      failingCheck: red.output.slice(-1300),
+    });
+  for (let i = 0; i < 3; i++) {
+    const result = await agent.ask(prompt, edits);
+    apply(work, feature.files, result.files);
+    const checked = check();
+    commands.push(checked);
+    if (!checked.exitCode) break;
+    prompt =
+      "Your last edit failed these unchanged tests. Compare the actual failing inputs and expected outputs in the test source to your current implementation. Preserve the baseline branches that already passed. Return a different edit that satisfies all examples. " +
+      JSON.stringify({
+        baseline: Object.fromEntries(
+          feature.files.map((p) => [p, existing[p]]),
+        ),
+        current: files(work, feature.files),
+        tests: checks,
+        failure: checked.output.slice(-2400),
+      });
+  }
+  if (commands.at(-1)!.exitCode)
+    throw new Error(
+      "Worker tests still fail: " + commands.at(-1)!.output.slice(-1000),
+    );
+  const summary = await agent.ask(
+    "All runner tests pass. Hand back your actual completed work, unfinished work, discovered issues and skill adherence. Empty arrays/string are appropriate for no issues or remaining work.",
+    handoffSchema,
+  );
+  if (
+    summary.outcome !== "success" ||
+    summary.remaining.length ||
+    summary.issues.some((x) => x.severity === "blocking")
+  ) {
+    store.event("incomplete_handoff", {
+      session: agent.id,
+      feature: feature.id,
+      ...summary,
+    });
+    throw new Error(
+      "Worker returned unfinished work: " +
+        (summary.remaining.join(", ") || summary.completed),
+    );
+  }
+  git(
+    work,
+    "add",
+    "--",
+    ...feature.files.filter((x) => readText(work, x, true) || existing[x]),
+    testPath,
+  );
+  git(
+    work,
+    "commit",
+    "-qm",
+    feature.id + ": " + feature.description.slice(0, 100),
+  );
+  return {
+    ...summary,
+    mission: m.id,
+    feature,
+    milestone: m.milestone,
+    revision: m.revision,
+    base: m.head,
+    candidate: git(work, "rev-parse", "HEAD"),
+    session: agent.id,
+    commands,
+    tests: [testPath],
+  };
+}
+export async function scrutinize(
+  store: Store,
+  m: Mission,
+  work: string,
+): Promise<Report> {
+  const due = dueAssertions(m),
+    check = isolated(work, m.project.check);
+  const session = randomUUID();
+  store.event("scrutiny_check", { session, candidate: m.head, ...check });
+  const outcomes: Result[] = due.map((a) => ({
+    id: a.id,
+    verdict: check.exitCode ? "fail" : "pass",
+    observed: "Independent check exited " + check.exitCode,
+  }));
+  const cumulative = git(work, "diff", m.base, m.head, "--");
+  if (cumulative.length > 48_000)
+    throw new Error("Cumulative diff exceeds the local reviewer context limit");
+  for (const h of m.handoffs.filter(
+    (h) => h.revision === m.revision && h.milestone === m.milestone,
+  )) {
+    const reviewer = new Agent(
+      store,
+      m,
+      "scrutiny",
+      "Independently review the assigned feature and its place in the cumulative change. Judge the current candidate. Report only concrete defects still present against the due assertions. Historical issues fixed later are resolved. Do not edit files.",
+    );
+    const review = await reviewer.ask(
+      JSON.stringify({
+        assertions: due,
+        feature: h.feature,
+        changes: git(work, "diff", h.base, h.candidate),
+        cumulative,
+        workerSummary: h.completed,
+        workerChecks: h.commands.map((c) => ({
+          command: c.command,
+          exit: c.exitCode,
+        })),
+        tests: h.tests,
+        skillFeedback: h.skillFeedback,
+        checks: check.output.slice(-2500),
+      }),
+      z.object({
+        summary: z.string(),
+        defects: z.array(
+          z.object({ id: z.string(), finding: z.string().min(1) }),
+        ),
+      }),
+    );
+    for (const defect of review.defects) {
+      const out = outcomes.find((x) => x.id === defect.id);
+      if (!out) throw new Error("Reviewer cited an unknown assertion");
+      out.verdict = "fail";
+      out.observed += ". " + defect.finding;
+    }
+    store.event("feature_review", {
+      session,
+      reviewer: reviewer.id,
+      feature: h.feature.id,
+      ...review,
+    });
+  }
+  return {
+    role: "scrutiny",
+    session,
+    revision: m.revision,
+    candidate: m.head,
+    milestone: m.milestone,
+    results: outcomes,
+  };
+}
+export async function userTest(
+  store: Store,
+  m: Mission,
+  work: string,
+): Promise<Report> {
+  const due = dueAssertions(m);
+  const initial = browserProbe(work, m.project.start, [], "", false);
+  const qa = new Agent(
+    store,
+    m,
+    "browser",
+    "You are an independent black-box user tester. You only receive user-visible requirements, controls and observations. Design the interaction sequence to exercise each requested outcome.",
+  );
+  const plan = await qa.ask(
+    "Every assertion starts in a new empty fixture. Include all prerequisite actions in each sequence, even when another case already exercised them. Use exact accessible labels for fill, exact button names for click, and fictional names. For click/reload set unused fields to empty strings. Do not click headings, status text, or submit a form without filling it. " +
+      JSON.stringify({
+        guide: m.project.userGuide,
+        initialScreen: initial.page,
+        assertions: due,
+      }),
+    z.object({ cases: z.array(actions).min(1) }),
+  );
+  validateResults(
+    due.map((a) => a.id),
+    plan.cases.map((c) => ({
+      id: c.id,
+      verdict: "inconclusive",
+      observed: "",
+    })),
+  );
+  const directory = join(store.dir, "evidence", qa.id);
+  mkdirSync(directory, { recursive: true });
+  const results: Result[] = [];
+  for (const test of plan.cases) {
+    const a = due.find((a) => a.id === test.id)!;
+    let steps = test.steps;
+    let result = browserProbe(
+      work,
+      m.project.start,
+      steps,
+      a.visibleText,
+      a.afterReload,
+    );
+    for (let retry = 0; result.error && retry < 2; retry++) {
+      const observation = {
+        id: a.id,
+        attempted: steps,
+        executed: result.actions,
+        page: result.page,
+        error: result.error,
+      };
+      store.event("browser_action_error", {
+        session: qa.id,
+        candidate: m.head,
+        ...observation,
+      });
+      const revised = await qa.ask(
+        "An interaction could not be performed. Inspect the observed controls and the user guide, then return a corrected complete sequence for this assertion. It will start from the empty initial screen again. Include every prerequisite for reaching controls that appear later. " +
+          JSON.stringify({
+            assertion: a,
+            initialScreen: initial.page,
+            guide: m.project.userGuide,
+            observation,
+          }),
+        actions,
+      );
+      if (revised.id !== a.id)
+        throw new Error("Browser retry changed the assertion ID");
+      steps = revised.steps;
+      result = browserProbe(
+        work,
+        m.project.start,
+        steps,
+        a.visibleText,
+        a.afterReload,
+      );
+    }
+    const evidence = "evidence/" + qa.id + "/" + a.id + ".png";
+    writeFileSync(
+      join(store.dir, evidence),
+      Buffer.from(result.screenshot, "base64"),
+    );
+    const verdict = result.error
+      ? "inconclusive"
+      : result.visible
+        ? "pass"
+        : "fail";
+    const observed = JSON.stringify({
+      actions: result.actions,
+      expected: a.visibleText,
+      page: result.page,
+      error: result.error,
+    });
+    results.push({ id: a.id, verdict, observed, evidence });
+  }
+  return {
+    role: "browser",
+    session: qa.id,
+    candidate: m.head,
+    revision: m.revision,
+    milestone: m.milestone,
+    results,
+  };
+}

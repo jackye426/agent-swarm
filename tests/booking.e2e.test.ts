@@ -1,0 +1,248 @@
+import assert from "node:assert/strict";
+import { execFileSync, spawn } from "node:child_process";
+import {
+  cpSync,
+  existsSync,
+  mkdtempSync,
+  readFileSync,
+  writeFileSync,
+} from "node:fs";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
+import { test } from "node:test";
+import type { Mission } from "../src/types.ts";
+
+const root = resolve(import.meta.dirname, "..");
+const live = process.env.TASKGRAPH_LIVE === "1";
+
+test(
+  "an approved booking mission survives restart, discovers a regression in Chromium and repairs it",
+  { skip: !live },
+  async () => {
+    const dir = mkdtempSync(
+      join(process.env.TASKGRAPH_DEMO_ROOT || tmpdir(), "booking-mission-"),
+    );
+    const source = join(dir, "source");
+    const home = join(dir, "mission");
+    console.log("Booking mission evidence: " + home);
+    cpSync(join(root, "examples/booking/app"), source, { recursive: true });
+    const git = (...args: string[]) =>
+      execFileSync("git", ["-C", source, ...args], { encoding: "utf8" }).trim();
+    git("init", "-q", "-b", "main");
+    git("add", ".");
+    git(
+      "-c",
+      "user.name=Demo",
+      "-c",
+      "user.email=demo@localhost",
+      "commit",
+      "-qm",
+      "Booking starter",
+    );
+    const original = git("rev-parse", "HEAD");
+    async function cli(args: string[], env = {}, code = 0): Promise<Mission> {
+      const proc = spawn(
+        process.execPath,
+        [join(root, "src/cli.ts"), ...args],
+        {
+          env: { ...process.env, ...env },
+          stdio: ["ignore", "pipe", "inherit"],
+        },
+      );
+      const output: Buffer[] = [];
+      proc.stdout.on("data", (b) => output.push(b));
+      const status = await new Promise<number | null>((done, reject) => {
+        proc.on("error", reject);
+        proc.on("close", done);
+      });
+      const result = JSON.parse(Buffer.concat(output).toString());
+      assert.equal(
+        status,
+        code,
+        args.join(" ") + ": " + (result.blocked || ""),
+      );
+      return result;
+    }
+    let state = await cli([
+      "plan",
+      home,
+      source,
+      join(root, "examples/booking/brief.md"),
+      join(root, "examples/booking/project.json"),
+    ]);
+    assert.equal(state.stage, "approval");
+    assert.deepEqual(
+      state.contract.assertions.map((a) => a.visibleText).sort(),
+      ["Booking confirmed", "Cancelled"],
+    );
+    assert.equal(state.milestones.length, 2);
+    assert.deepEqual(
+      state.milestones.map((s) => s.features.map((f) => f.files)),
+      [[["booking.mjs"]], [["cancellation.mjs"]]],
+    );
+    assert.equal(
+      state.contract.assertions.find((a) => a.id === "CANCEL")?.afterReload,
+      true,
+    );
+    assert.equal(state.handoffs.length, 0);
+    state = await cli(["approve", home, state.revision]);
+    let restartSeen = false,
+      blockedSeen = false;
+    for (let n = 0; n < 30 && state.stage !== "complete"; n++) {
+      if (!restartSeen && state.milestone === 1 && state.stage === "worker") {
+        let committed = "";
+        const proc = spawn(
+          process.execPath,
+          [join(root, "src/cli.ts"), "run", home],
+          { stdio: ["ignore", "pipe", "inherit"] },
+        );
+        const closed = new Promise<number | null>((done, reject) => {
+          proc.once("close", done);
+          proc.once("error", reject);
+        });
+        let lines = "";
+        proc.stdout.on("data", (chunk) => {
+          lines += chunk;
+          while (lines.includes("\n")) {
+            const i = lines.indexOf("\n"),
+              line = lines.slice(0, i);
+            lines = lines.slice(i + 1);
+            if (!line.startsWith('{"checkpoint":')) continue;
+            const { checkpoint } = JSON.parse(line);
+            if (checkpoint.stage === "scrutiny" && !checkpoint.blocked) {
+              committed = checkpoint.head;
+              proc.kill("SIGKILL");
+            }
+          }
+        });
+        await closed;
+        state = await cli(["status", home]);
+        assert.ok(committed, state.blocked || "missing post-commit checkpoint");
+        assert.equal(state.head, committed);
+        assert.equal(state.stage, "scrutiny");
+        restartSeen = true;
+      }
+      if (!blockedSeen && state.stage === "browser") {
+        state = await cli(
+          ["step", home],
+          { TASKGRAPH_CHROMIUM: join(dir, "unavailable-chromium") },
+          2,
+        );
+        assert.match(state.blocked || "", /chromium|browser/i);
+        assert.equal(state.stage, "browser");
+        state = await cli(["resume", home]);
+        blockedSeen = true;
+      }
+      state = await cli(["step", home]);
+      console.log(
+        state.stage,
+        state.milestone,
+        state.head.slice(0, 8),
+        state.blocked || "",
+      );
+      assert.ok(!state.blocked, state.blocked || "");
+    }
+    assert.equal(state.stage, "complete");
+    assert.ok(restartSeen && blockedSeen);
+    const confirmation = state.contract.assertions.find(
+      (a) => a.visibleText === "Booking confirmed",
+    )!.id;
+    const failures = state.reports.filter(
+      (r) =>
+        r.role === "browser" &&
+        r.results.some((x) => x.id === confirmation && x.verdict === "fail"),
+    );
+    assert.ok(
+      failures.length,
+      "browser independently observed the earlier confirmation regression",
+    );
+    const failed = failures[0];
+    assert.equal(failed.milestone, 1);
+    assert.ok(
+      state.reports.some(
+        (r) =>
+          r.role === "browser" &&
+          r.milestone === 0 &&
+          r.results.some((x) => x.id === confirmation && x.verdict === "pass"),
+      ),
+    );
+    const cancelOnBroken = failed.results.find((x) => x.id === "CANCEL");
+    assert.equal(
+      cancelOnBroken?.verdict,
+      "pass",
+      "cancellation still works on the broken candidate",
+    );
+    const cancelActions: string[] = JSON.parse(
+      cancelOnBroken!.observed,
+    ).actions;
+    assert.ok(
+      cancelActions.includes("click Cancel booking") &&
+        cancelActions.includes("reload to verify persistence"),
+    );
+    assert.ok(
+      JSON.parse(
+        failed.results.find((x) => x.id === confirmation)!.observed,
+      ).actions.includes("click Book"),
+    );
+    assert.ok(
+      state.handoffs.some(
+        (h) =>
+          h.feature.fixFor === failed.candidate &&
+          h.feature.fulfills.includes(confirmation),
+      ),
+    );
+    for (const role of ["scrutiny", "browser"]) {
+      const final = state.reports.find(
+        (r) =>
+          r.role === role &&
+          r.candidate === state.head &&
+          r.revision === state.revision,
+      );
+      assert.ok(
+        final &&
+          final.results.length === 2 &&
+          final.results.every((x) => x.verdict === "pass"),
+      );
+    }
+    for (const r of state.reports.filter((r) => r.role === "browser")) {
+      for (const x of r.results) {
+        assert.ok(x.evidence && existsSync(join(home, x.evidence)));
+        assert.equal(
+          readFileSync(join(home, x.evidence)).subarray(1, 4).toString(),
+          "PNG",
+        );
+      }
+    }
+    const commits = state.handoffs.map((h) => h.candidate);
+    assert.equal(new Set(commits).size, commits.length);
+    for (const [i, handoff] of state.handoffs.entries()) {
+      assert.equal(handoff.base, i === 0 ? original : commits[i - 1]);
+      assert.equal(handoff.commands[0].exitCode, 0);
+      assert.ok(
+        handoff.commands.some(
+          (c) => c.exitCode !== 0 && c.output.includes("ERR_ASSERTION"),
+        ),
+      );
+      assert.equal(handoff.commands.at(-1)?.exitCode, 0);
+    }
+    const sessions = [...state.handoffs, ...state.reports].map(
+      (r) => r.session,
+    );
+    assert.equal(new Set(sessions).size, sessions.length);
+    assert.equal(git("rev-parse", "main"), original);
+    writeFileSync(
+      join(dir, "result.json"),
+      JSON.stringify(
+        {
+          revision: state.revision,
+          head: state.head,
+          failed: failed.candidate,
+          home,
+        },
+        null,
+        2,
+      ),
+    );
+    writeFileSync(join(home, "review.json"), JSON.stringify(state, null, 2));
+  },
+);

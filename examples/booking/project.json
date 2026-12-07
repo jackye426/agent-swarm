@@ -1,0 +1,20 @@
+{
+  "productFiles": ["booking.mjs", "cancellation.mjs", "confirmation-view.mjs"],
+  "initialFileScopes": {
+    "CONFIRM": ["booking.mjs"],
+    "CANCEL": ["cancellation.mjs"]
+  },
+  "testFiles": [
+    "test/booking.test.mjs",
+    "test/cancellation.test.mjs",
+    "test/confirmation-view.test.mjs"
+  ],
+  "contextFiles": ["AGENTS.md", "test/starter.test.mjs"],
+  "skills": {
+    "node-feature": "skills/node-feature.md"
+  },
+  "check": ["node", "--test"],
+  "start": ["node", "app.mjs"],
+  "userGuide": "The form has a textbox labelled Name and a button named Book. Each scenario starts with no bookings. Create a booking to reveal its Cancel booking button. History is on the same page. Reload to check saved history.",
+  "maxCorrections": 3
+}

@@ -1,59 +1,23 @@
 {
-  "name": "taskgraph-os",
+  "name": "taskgraph-missions",
   "version": "0.1.0",
   "private": true,
-  "description": "State-centric control plane for agentic work",
   "type": "module",
+  "engines": {
+    "node": ">=24.0.0"
+  },
   "scripts": {
-    "validate:contracts": "tsx scripts/validate-contract.ts",
-    "validate:contracts:strict": "tsx scripts/validate-contract.ts --strict",
-    "validate:evidence": "tsx scripts/validate-evidence.ts",
-    "validate": "npm run validate:contracts && npm run validate:evidence",
-    "test": "tsx --test tests/**/*.test.ts",
-    "healthcheck": "tsx scripts/healthcheck.ts",
-    "watchdog": "tsx scripts/watchdog.ts",
-    "watchdog:once": "tsx scripts/watchdog.ts --once",
-    "verify:phase3-4": "tsx scripts/verify-phase3-4.ts",
-    "smoke:line2": "tsx scripts/smoke-line2-intake.ts",
-    "watch:task": "tsx scripts/watch-task.ts",
-    "start:gated": "tsx scripts/start-gated.ts",
-    "enqueue": "tsx scripts/enqueue-job.ts",
-    "reseed:hygiene": "tsx scripts/reseed-hygiene.ts",
-    "smoke:seed": "tsx scripts/smoke-seed-planning.ts",
-    "smoke:seed:engineering": "tsx scripts/smoke-seed-engineering.ts",
-    "smoke:reset:engineering": "tsx scripts/reset-task-engineering.ts",
-    "smoke:seed:verification": "tsx scripts/smoke-seed-verification.ts",
-    "smoke:inspect": "tsx scripts/smoke-inspect-task.ts",
-    "smoke:enqueue:execution": "tsx scripts/smoke-enqueue-execution.ts",
-    "pipeline:run": "tsx scripts/run-full-pipeline.ts",
-    "recover:verdict": "tsx scripts/recover-task-verdict.ts",
-    "recover:stale-rework": "tsx scripts/recover-stale-rework.ts",
-    "smoke:test:interrupt": "tsx scripts/smoke-test-interrupt.ts",
-    "seed:t003": "tsx scripts/seed-t003.ts",
-    "seed:decisions": "tsx scripts/seed-decisions.ts",
-    "intake": "tsx src/intake/index.ts",
-    "scheduler": "tsx src/scheduler/index.ts",
-    "scheduler:once": "tsx src/scheduler/index.ts --once",
+    "mission": "node src/cli.ts",
     "typecheck": "tsc --noEmit",
-    "test:queue-acl": "node --test tests/database/queue-acl.test.mjs"
+    "test": "node --test tests/*.test.ts",
+    "test:booking": "TASKGRAPH_LIVE=1 node --test tests/booking.e2e.test.ts"
   },
   "dependencies": {
-    "@langchain/langgraph": "^0.2.71",
-    "@langchain/langgraph-checkpoint-postgres": "^0.0.5",
-    "@supabase/supabase-js": "^2.49.4",
-    "dotenv": "^17.4.2",
-    "express": "^5.2.1",
-    "grammy": "^1.44.0",
-    "js-yaml": "^4.1.0",
-    "zod": "^3.24.2"
+    "playwright-core": "1.65.2",
+    "zod": "4.6.7"
   },
   "devDependencies": {
-    "@electric-sql/pglite": "0.3.14",
-    "@types/express": "^5.0.6",
-    "@types/js-yaml": "^4.0.9",
-    "@types/node": "^22.10.2",
-    "@types/pg": "^8.20.0",
-    "tsx": "^4.19.2",
-    "typescript": "^5.7.2"
+    "@types/node": "^24.0.0",
+    "typescript": "~5.9.3"
   }
 }
