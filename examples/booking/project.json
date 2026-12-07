@@ -10,6 +10,12 @@
       "observations": { "cancelled": "boolean", "historyStatus": "string" }
     }
   },
+  "correctiveTestFixtures": {
+    "CONFIRM": {
+      "module": "fixtures/confirmation-flow.mjs",
+      "observations": { "onArrival": "string", "afterBooking": "string" }
+    }
+  },
   "testFiles": [
     "test/booking.test.mjs",
     "test/cancellation.test.mjs",

@@ -13,8 +13,8 @@ import {
 import { browserProbe, isolated } from "./sandbox.ts";
 import {
   dueAssertions,
+  featureTestFixture,
   handoffSchema,
-  initialTestFixture,
   validateResults,
   type Feature,
   type Handoff,
@@ -82,7 +82,7 @@ export async function workFeature(
   feature: Feature,
 ): Promise<Handoff> {
   const p = m.project;
-  const fixture = initialTestFixture(feature, p);
+  const fixture = featureTestFixture(feature, p);
   const agent = new Agent(
     store,
     m,
@@ -188,6 +188,7 @@ export async function workFeature(
   const checks = files(work, [
     ...p.testFiles,
     ...p.contextFiles.filter((path) => /\.(test|spec)\.[^/]+$/.test(path)),
+    ...(fixture ? [fixture.module] : []),
   ]);
   let prompt =
     "Implement the smallest change that passes both the new assertion and all earlier tests. In expectedBehavior, summarize what happens on the existing and new example inputs. Preserve input-dependent values and existing behavior outside the failing case. Return complete changed product files. " +
@@ -282,7 +283,7 @@ export async function scrutinize(
   for (const h of m.handoffs.filter(
     (h) => h.revision === m.revision && h.milestone === m.milestone,
   )) {
-    const fixture = initialTestFixture(h.feature, m.project);
+    const fixture = featureTestFixture(h.feature, m.project);
     const reviewer = new Agent(
       store,
       m,

@@ -28,7 +28,7 @@ import { Store } from "../src/store.ts";
 import {
   currentReport,
   dueAssertions,
-  initialTestFixture,
+  featureTestFixture,
   validatePlan,
   validateResults,
   type Feature,
@@ -393,9 +393,9 @@ test("the cancellation fixture passes the same fresh, booked array to the produc
   const work = join(home, "work");
   const path = "test/cancellation.test.mjs";
   const cancelFeature = { ...feature, fulfills: ["CANCEL"] };
-  const fixture = initialTestFixture(cancelFeature, m.project)!;
+  const fixture = featureTestFixture(cancelFeature, m.project)!;
   assert.equal(
-    initialTestFixture(
+    featureTestFixture(
       { ...cancelFeature, fixFor: "failed-candidate" },
       m.project,
     ),
@@ -468,16 +468,67 @@ export function cancel(rows, name) {
   assert.match(green.stdout, /pass 2/);
 });
 
+test("the confirmation repair reproduces the notice with the app's active cancellation setting", (t) => {
+  const { home, m } = setup(t);
+  const work = join(home, "work");
+  const fix = { ...feature, fixFor: m.head };
+  assert.equal(featureTestFixture(feature, m.project), undefined);
+  assert.equal(
+    featureTestFixture({ ...fix, fulfills: ["CONFIRM", "CANCEL"] }, m.project),
+    undefined,
+  );
+  const fixture = featureTestFixture(fix, m.project)!;
+  const path = "test/confirmation-view.test.mjs";
+  const regression = testFromFixture(
+    fixture,
+    fixtureTestSchema([path], fixture).parse({
+      path,
+      title: "a booking displays its notice",
+      expected: { onArrival: "", afterBooking: "Booking confirmed" },
+    }),
+  );
+  writeFileSync(join(work, path), appendNodeTest("", regression));
+  writeFileSync(
+    join(work, "booking.mjs"),
+    'export function book(rows, name) { rows.push({ name, status: "Booked" }); return "Booking confirmed"; }',
+  );
+  const check = () =>
+    spawnSync(process.execPath, ["--test", path], {
+      cwd: work,
+      encoding: "utf8",
+      env: { PATH: process.env.PATH },
+    });
+  assert.equal(check().status, 0);
+  writeFileSync(
+    join(work, "cancellation.mjs"),
+    "export const canCancel = true;",
+  );
+  const red = check();
+  assert.equal(red.status, 1);
+  assert.match(red.stdout, /ERR_ASSERTION/);
+  assert.match(red.stdout, /actual: ''/);
+  assert.match(red.stdout, /expected: 'Booking confirmed'/);
+  writeFileSync(
+    join(work, "confirmation-view.mjs"),
+    "export function confirmationText(notice) { return notice; }",
+  );
+  const green = check();
+  assert.equal(green.status, 0, green.stdout);
+});
+
 test("a configured fixture is present at initialization and outside worker edit scopes", (t) => {
   const { home, source, m } = setup(t);
   const config = join(home, "fixture-manifest.json");
   const fixture = m.project.initialTestFixtures!.CANCEL;
-  const create = (module: string) => {
+  const create = (
+    module: string,
+    key: "initialTestFixtures" | "correctiveTestFixtures" = "initialTestFixtures",
+  ) => {
     writeFileSync(
       config,
       JSON.stringify({
         ...m.project,
-        initialTestFixtures: { CANCEL: { ...fixture, module } },
+        [key]: { CANCEL: { ...fixture, module } },
       }),
     );
     return initialize(
@@ -493,4 +544,12 @@ test("a configured fixture is present at initialization and outside worker edit 
     /Duplicate project path/,
   );
   assert.throws(() => create("fixtures/missing.mjs"), /ENOENT/);
+  assert.throws(
+    () => create("confirmation-view.mjs", "correctiveTestFixtures"),
+    /Duplicate project path/,
+  );
+  assert.throws(
+    () => create("fixtures/missing.mjs", "correctiveTestFixtures"),
+    /ENOENT/,
+  );
 });

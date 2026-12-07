@@ -14,6 +14,7 @@ import {
   decompositionSchema,
   dueAssertions,
   featureSchema,
+  featureTestFixture,
   initialScope,
   projectSchema,
   unique,
@@ -33,7 +34,10 @@ export function initialize(
   const project = projectSchema.parse(JSON.parse(readFileSync(config, "utf8")));
   const fixtureModules = [
     ...new Set(
-      Object.values(project.initialTestFixtures ?? {}).map((f) => f.module),
+      [
+        ...Object.values(project.initialTestFixtures ?? {}),
+        ...Object.values(project.correctiveTestFixtures ?? {}),
+      ].map((fixture) => fixture.module),
     ),
   ];
   unique(
@@ -242,6 +246,10 @@ async function correct(store: Store, m: Mission) {
   ].flatMap((r) => r?.results.filter((x) => x.verdict === "fail") || []);
   if (!findings.length) throw new Error("No actionable findings");
   const required = [...new Set(findings.map((x) => x.id))];
+  const fixture = featureTestFixture(
+    { fulfills: required, fixFor: m.head },
+    m.project,
+  );
   const planner = new Agent(
     store,
     m,
@@ -261,6 +269,7 @@ async function correct(store: Store, m: Mission) {
         contract: m.contract,
         failedAssertionIds: required,
         findings,
+        regressionFixture: fixture ? readText(work, fixture.module) : undefined,
         product,
         completed,
         skills: Object.keys(m.project.skills),

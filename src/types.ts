@@ -25,6 +25,7 @@ export const projectSchema = z
     contextFiles: z.array(path),
     initialFileScopes: z.record(id, z.array(path).min(1)).optional(),
     initialTestFixtures: z.record(id, testFixtureSchema).optional(),
+    correctiveTestFixtures: z.record(id, testFixtureSchema).optional(),
     skills: z.record(id, path),
     check: z.array(text).min(1),
     start: z.array(text).min(1),
@@ -58,15 +59,15 @@ export type Feature = z.infer<typeof featureSchema> & {
   fixFor?: string;
   milestoneIndex?: number;
 };
-export function initialTestFixture(feature: Feature, project: Project) {
+export function featureTestFixture(
+  feature: Pick<Feature, "fulfills" | "fixFor">,
+  project: Project,
+) {
   const [id] = feature.fulfills;
-  const fixtures = project.initialTestFixtures;
-  if (
-    !feature.fixFor &&
-    feature.fulfills.length === 1 &&
-    fixtures &&
-    Object.hasOwn(fixtures, id)
-  )
+  const fixtures = feature.fixFor
+    ? project.correctiveTestFixtures
+    : project.initialTestFixtures;
+  if (feature.fulfills.length === 1 && fixtures && Object.hasOwn(fixtures, id))
     return fixtures[id];
 }
 export const decompositionSchema = z.object({
