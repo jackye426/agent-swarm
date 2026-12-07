@@ -69,6 +69,8 @@ In the recorded booking mission, adding cancellation passed the unit tests and c
 
 The unattended run completed the same milestones and repair after one approval. Replay its three commits with `npm run replay:booking -- examples/booking/unattended-run`. [Unattended run, approval audit and screenshots](examples/booking/unattended-run/README.md)
 
+The Mission Control export also traces the failed confirmation to the cancellation commit, the repair assignment, the corrective worker and the final screenshot. Use `npm run replay:booking -- examples/booking/findings-run` to replay that run. [Booking findings and evidence](examples/booking/findings-run/README.md)
+
 ### Replay the recorded run
 
 Use Node.js 24+, Git, Linux with working unprivileged Bubblewrap (`bwrap`), and system Chromium under `/usr`. From the repository root, replay the saved browser interactions against each captured commit.
@@ -132,6 +134,8 @@ npm run mission -- run /tmp/my-mission
 ## Run the importer test
 
 With the model endpoint configured, `npm run test:importer:unattended` creates a fresh Git repository, approves the proposal and runs the mission by ID. The importer has separate single-record and batch commands. The test requires independent evidence that adding batch support made the single-record command print `Imported 1` and exit zero while saving the wrong ID. Completion requires a corrective commit and passing evidence for both commands. [Brief](examples/importer/brief.md) · [Live acceptance test](tests/importer.e2e.test.ts)
+
+Use `npm run replay:importer` to run the saved commands against the exported Git commits and compare the exit codes, stdout and JSON files to the recorded observations. [Importer findings and evidence](examples/importer/unattended-run/README.md)
 
 ## Mission Control
 

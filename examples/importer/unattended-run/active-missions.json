@@ -1,0 +1,22 @@
+{
+  "observedAt": "2026-12-07T22:32:28.695910+00:00",
+  "command": "mission list",
+  "missions": [
+    {
+      "id": "01d9771d-a10e-46d4-a83e-95dc0231ab20",
+      "stage": "worker",
+      "milestone": "Enable booking cancellation with status update",
+      "head": "df4d3c88e67eade4387eda2322b5b455d2055c20",
+      "paused": false,
+      "blocked": null
+    },
+    {
+      "id": "bed316e7-0cd2-41b1-a59e-ad0326c6c7e4",
+      "stage": "correct",
+      "milestone": "Implement batch record import with --batch",
+      "head": "8e0aeaf9df57781e0f6346435327bd1b0cd5385f",
+      "paused": false,
+      "blocked": null
+    }
+  ]
+}

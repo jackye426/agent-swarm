@@ -1,0 +1,55 @@
+{
+  "assertion": "BATCH",
+  "revision": "c1766290625e76869dec17e3c63cd59d741bf81f9fba2e3777ec8ed7e17eadf9",
+  "candidate": "3bdc41e3bd826fafa44304ff634bec5f6437e2e9",
+  "session": "4752dd58-005b-43a0-9d14-83fa95db7321",
+  "command": [
+    "node",
+    "/app/import.mjs",
+    "--batch"
+  ],
+  "expected": {
+    "args": [
+      "--batch"
+    ],
+    "stdin": "[{\"id\":\"R-17\",\"name\":\"Fern Lake\"},{\"id\":\"R-29\",\"name\":\"Iris Hill\"}]",
+    "exitCode": 0,
+    "stdout": "Imported 2\n",
+    "records": [
+      {
+        "path": "records.json",
+        "json": [
+          {
+            "id": "R-17",
+            "name": "Fern Lake"
+          },
+          {
+            "id": "R-29",
+            "name": "Iris Hill"
+          }
+        ]
+      }
+    ]
+  },
+  "actual": {
+    "exitCode": 0,
+    "stdout": "Imported 2\n",
+    "stderr": "",
+    "records": [
+      {
+        "path": "records.json",
+        "value": [
+          {
+            "id": "R-17",
+            "name": "Fern Lake"
+          },
+          {
+            "id": "R-29",
+            "name": "Iris Hill"
+          }
+        ]
+      }
+    ]
+  },
+  "verdict": "pass"
+}

@@ -1,0 +1,51 @@
+{
+  "assertion": "SINGLE",
+  "revision": "c1766290625e76869dec17e3c63cd59d741bf81f9fba2e3777ec8ed7e17eadf9",
+  "candidate": "b4790b2c0e5545d76cac900212475c42c1f31651",
+  "session": "6d67f2a9-20b5-4f03-b1c8-0367b90e83a8",
+  "command": [
+    "node",
+    "/app/import.mjs",
+    "--one",
+    "R-17",
+    "Fern Lake"
+  ],
+  "expected": {
+    "args": [
+      "--one",
+      "R-17",
+      "Fern Lake"
+    ],
+    "stdin": "",
+    "exitCode": 0,
+    "stdout": "Imported 1\n",
+    "records": [
+      {
+        "path": "records.json",
+        "json": [
+          {
+            "id": "R-17",
+            "name": "Fern Lake"
+          }
+        ]
+      }
+    ]
+  },
+  "actual": {
+    "exitCode": 0,
+    "stdout": "Imported 1\n",
+    "stderr": "",
+    "records": [
+      {
+        "path": "records.json",
+        "value": [
+          {
+            "id": "R-17",
+            "name": "Fern Lake"
+          }
+        ]
+      }
+    ]
+  },
+  "verdict": "pass"
+}
