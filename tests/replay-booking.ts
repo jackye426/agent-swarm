@@ -4,15 +4,55 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { checkout, git } from "../src/git.ts";
 import { browserProbe, isolated, type BrowserAction } from "../src/sandbox.ts";
-import { contractSchema, projectSchema, type Mission } from "../src/types.ts";
+import {
+  contractSchema,
+  projectSchema,
+  type Mission,
+  type Report,
+} from "../src/types.ts";
+import type { missionReview } from "../src/review.ts";
 
 const proof = resolve(
   process.argv[2] ??
     join(import.meta.dirname, "../examples/booking/verified-run"),
 );
-const mission: Mission = JSON.parse(
-  readFileSync(join(proof, "review.json"), "utf8"),
-);
+function recording() {
+  const saved: Mission | ReturnType<typeof missionReview> = JSON.parse(
+    readFileSync(join(proof, "review.json"), "utf8"),
+  );
+  if ("contract" in saved) return { ...saved, bundle: "booking.bundle" };
+  const proposal = saved.proposals.find((p) => p.revision === saved.approved);
+  assert.ok(proposal?.approvals.length);
+  const reports = new Map<string, Report>();
+  for (const trace of saved.traces.filter(
+    (t) => t.revision === saved.approved,
+  )) {
+    for (const v of trace.validation.filter((v) => v.role === "browser")) {
+      const report = reports.get(v.session) ?? {
+        role: v.role,
+        session: v.session,
+        revision: trace.revision,
+        candidate: v.candidate,
+        milestone: v.milestone,
+        results: [],
+      };
+      report.results.push({
+        id: v.id,
+        observed: v.observed,
+        verdict: v.verdict,
+        evidence: v.evidence,
+      });
+      reports.set(v.session, report);
+    }
+  }
+  return {
+    ...saved,
+    ...proposal,
+    reports: [...reports.values()],
+    bundle: "mission.bundle",
+  };
+}
+const mission = recording();
 const project = projectSchema.parse(mission.project);
 const { assertions } = contractSchema.parse(mission.contract);
 const directory = mkdtempSync(join(tmpdir(), "booking-replay-"));
@@ -24,7 +64,7 @@ try {
     "clone",
     "--bare",
     "--",
-    join(proof, "booking.bundle"),
+    join(proof, mission.bundle),
     "repo.git",
   );
   assert.equal(
