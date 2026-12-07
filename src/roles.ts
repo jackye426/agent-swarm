@@ -41,6 +41,22 @@ function files(work: string, paths: string[]) {
     paths.map((path) => [path, readText(work, path, true)]),
   );
 }
+function operatorNote(
+  store: Store,
+  m: Mission,
+  action: "resume" | "revalidate",
+) {
+  const event = store
+    .events()
+    .findLast(
+      (e) =>
+        e.kind === action &&
+        e.data.candidate === m.head &&
+        e.data.revision === m.revision &&
+        e.data.stage === m.stage,
+    );
+  return event?.data.args.join(" ") || undefined;
+}
 function apply(
   work: string,
   allowed: string[],
@@ -81,6 +97,7 @@ export async function workFeature(
     p.skills[feature.skill],
   ]);
   const data = {
+    operatorGuidance: operatorNote(store, m, "resume"),
     feature,
     contract: m.contract,
     files: existing,
@@ -125,7 +142,18 @@ export async function workFeature(
     const test = await agent.ask(testPrompt, schema);
     if (testPath && testPath !== test.path)
       throw new Error("Test revision changed its path");
-    writeText(work, test.path, appendNodeTest(existing[test.path], test));
+    let content: string;
+    try {
+      content = appendNodeTest(existing[test.path], test);
+    } catch (e) {
+      if (!(e instanceof SyntaxError)) throw e;
+      testPrompt =
+        e.message +
+        ". Correct the test using one expression per field. " +
+        testInstructions;
+      continue;
+    }
+    writeText(work, test.path, content);
     testPath = test.path;
     red = check();
     if (red.exitCode !== 0 && red.output.includes("ERR_ASSERTION")) break;
@@ -244,6 +272,7 @@ export async function scrutinize(
     const review = await reviewer.ask(
       JSON.stringify({
         assertions: due,
+        operatorQuestion: operatorNote(store, m, "revalidate"),
         feature: h.feature,
         changes: git(work, "diff", h.base, h.candidate),
         cumulative,

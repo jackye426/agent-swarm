@@ -357,6 +357,17 @@ test("native test scaffolding binds the declared exports and keeps earlier tests
     }),
   );
   const first = appendNodeTest("", schema.parse(input));
+  assert.throws(
+    () =>
+      appendNodeTest(
+        "",
+        schema.parse({
+          ...input,
+          setup: [{ name: "items", expression: "[].push(1); []" }],
+        }),
+      ),
+    /single JavaScript expression/,
+  );
   const amended = appendNodeTest(
     first,
     schema.parse({ ...input, title: "a second empty notice" }),

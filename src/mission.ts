@@ -484,6 +484,8 @@ export async function control(store: Store, action: string, args: string[]) {
       m.models[role as Role] = { model, effort };
     } else throw new Error("Unknown operator action " + action);
     store.persist(m, action, {
+      candidate: m.head,
+      stage: m.stage,
       revision: m.revision,
       args: action === "revise" ? [] : args,
     });

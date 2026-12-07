@@ -174,9 +174,10 @@ test(
             }
           }
         });
-        assert.equal(await closed, "SIGKILL");
+        const signal = await closed;
         state = await cli(["status", home]);
         assert.ok(committed, state.blocked || "missing post-commit checkpoint");
+        assert.equal(signal, "SIGKILL");
         assert.equal(state.head, committed);
         assert.equal(state.stage, "scrutiny");
         writeFileSync(
