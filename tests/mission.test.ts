@@ -508,6 +508,22 @@ test("the confirmation repair reproduces the notice with the app's active cancel
   assert.match(red.stdout, /ERR_ASSERTION/);
   assert.match(red.stdout, /actual: ''/);
   assert.match(red.stdout, /expected: 'Booking confirmed'/);
+  const observed = JSON.parse(
+    execFileSync(
+      process.execPath,
+      [
+        "--input-type=module",
+        "-e",
+        'import { observe } from "./fixtures/confirmation-flow.mjs"; console.log(JSON.stringify(observe()));',
+      ],
+      { cwd: work, encoding: "utf8" },
+    ),
+  );
+  assert.deepEqual(observed.inputs, {
+    onArrival: { notice: "", canCancel: true },
+    afterBooking: { notice: "Booking confirmed", canCancel: true },
+  });
+  assert.equal(observed.afterBooking, "");
   writeFileSync(
     join(work, "confirmation-view.mjs"),
     "export function confirmationText(notice) { return notice; }",

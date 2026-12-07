@@ -7,6 +7,7 @@ import { checkout, git, makeRepo, readText } from "./git.ts";
 import { scrutinize, userTest, workFeature } from "./roles.ts";
 import { browserProbe } from "./sandbox.ts";
 import { Store } from "./store.ts";
+import { observeFixture } from "./node-test.ts";
 import {
   assertionSchema,
   contractSchema,
@@ -264,12 +265,12 @@ async function correct(store: Store, m: Mission) {
     .filter((h) => h.revision === m.revision)
     .map((h) => h.feature.id);
   const proposal = await planner.ask(
-    "Design a uniquely named corrective feature that resolves the supplied findings. Choose the responsible product files and describe the change and how to verify it. The runner attaches the failed assertion IDs and candidate commit. Use only completed features as dependencies.\n" +
+    "Design a uniquely named corrective feature that resolves the supplied findings. Describe the behavior at the actual inputs observed on this candidate. Choose the responsible product files and describe how to verify the change. The runner attaches the failed assertion IDs and candidate commit. Use only completed features as dependencies.\n" +
       JSON.stringify({
         contract: m.contract,
         failedAssertionIds: required,
         findings,
-        regressionFixture: fixture ? readText(work, fixture.module) : undefined,
+        observedExamples: fixture ? observeFixture(work, fixture) : undefined,
         product,
         completed,
         skills: Object.keys(m.project.skills),

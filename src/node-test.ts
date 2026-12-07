@@ -1,6 +1,7 @@
 import { posix } from "node:path";
 import { Script } from "node:vm";
 import { z } from "zod";
+import { isolated } from "./sandbox.ts";
 import type { TestFixture } from "./types.ts";
 
 const binding = z.string().regex(/^[A-Za-z_$][A-Za-z0-9_$]*$/);
@@ -28,6 +29,27 @@ export function nodeTestSchema(paths: string[], modules: string[]) {
 }
 
 const scalar = { boolean: z.boolean(), number: z.number(), string: z.string() };
+
+export function observeFixture(work: string, fixture: TestFixture) {
+  const marker = "TASKGRAPH_FIXTURE_RESULT ";
+  const script = `import { observe } from ${JSON.stringify("./" + fixture.module)};
+    console.log(${JSON.stringify("\n" + marker)} + JSON.stringify(await observe()));`;
+  const result = isolated(work, ["node", "--input-type=module", "-e", script]);
+  const line = result.output.split("\n").findLast((s) => s.startsWith(marker));
+  if (result.exitCode || !line)
+    throw new Error(
+      "Could not observe the corrective fixture: " + result.output.slice(-1000),
+    );
+  const observed = z
+    .object({ inputs: z.record(z.string(), z.unknown()).optional() })
+    .catchall(z.unknown())
+    .parse(JSON.parse(line.slice(marker.length)));
+  return Object.keys(fixture.observations).map((field) => ({
+    field,
+    inputs: observed.inputs?.[field],
+    actual: observed[field],
+  }));
+}
 
 export function fixtureTestSchema(paths: string[], fixture: TestFixture) {
   const fields = Object.fromEntries(

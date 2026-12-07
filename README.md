@@ -109,7 +109,7 @@ The optional `initialFileScopes` field sets the source files each initial assert
 
 For an initial feature with a single assertion, `initialTestFixtures` can name a module that exports `observe()` and declare its result fields. The fixture calls the code under test with fresh data. The worker supplies the expected values. For cancellation, the fixture books a guest, passes the same array to `cancel` and returns both the result and the guest's status in booking history. [Cancellation fixture](examples/booking/app/fixtures/cancel-existing.mjs)
 
-For a corrective feature with a single failed assertion, `correctiveTestFixtures` uses the same format. The booking confirmation fixture reads the app's active cancellation setting and returns the notice before and after booking. [Confirmation fixture](examples/booking/app/fixtures/confirmation-flow.mjs)
+For a corrective feature with a single failed assertion, `correctiveTestFixtures` uses the same format. A fixture can return an `inputs` object keyed by observation name. The runner executes it on the failing commit and pairs the observed arguments and result with the worker's expected value. The booking example records the input notice and the app's active cancellation setting. [Confirmation fixture](examples/booking/app/fixtures/confirmation-flow.mjs)
 
 ```sh
 npm run mission -- plan /tmp/my-mission /path/to/local/repo brief.md project.json

@@ -8,6 +8,7 @@ import {
   appendNodeTest,
   fixtureTestSchema,
   nodeTestSchema,
+  observeFixture,
   testFromFixture,
 } from "./node-test.ts";
 import { browserProbe, isolated } from "./sandbox.ts";
@@ -83,6 +84,8 @@ export async function workFeature(
 ): Promise<Handoff> {
   const p = m.project;
   const fixture = featureTestFixture(feature, p);
+  const observed =
+    fixture && feature.fixFor ? observeFixture(work, fixture) : undefined;
   const agent = new Agent(
     store,
     m,
@@ -106,6 +109,7 @@ export async function workFeature(
   ]);
   const data = {
     operatorGuidance: operatorNote(store, m, "resume"),
+    observedExamples: observed,
     feature,
     contract: m.contract,
     files: existing,
@@ -136,6 +140,7 @@ export async function workFeature(
     );
   let red;
   let testPath = "";
+  let expected: Record<string, string | number | boolean> = {};
   const unusedTestFiles = p.testFiles.filter((path) => !existing[path]);
   const writableTests = unusedTestFiles.length ? unusedTestFiles : p.testFiles;
   const schema = nodeTestSchema(writableTests, readableModules);
@@ -150,15 +155,17 @@ export async function workFeature(
     "\n" +
     JSON.stringify(data);
   for (let i = 0; i < 3; i++) {
-    const test = fixture
-      ? testFromFixture(
-          fixture,
-          await agent.ask(
-            testPrompt,
-            fixtureTestSchema(writableTests, fixture),
-          ),
-        )
-      : await agent.ask(testPrompt, schema);
+    let test;
+    if (fixture) {
+      const proposal = await agent.ask(
+        testPrompt,
+        fixtureTestSchema(writableTests, fixture),
+      );
+      expected = proposal.expected;
+      test = testFromFixture(fixture, proposal);
+    } else {
+      test = await agent.ask(testPrompt, schema);
+    }
     if (testPath && testPath !== test.path)
       throw new Error("Test revision changed its path");
     let content: string;
@@ -185,6 +192,17 @@ export async function workFeature(
   if (!red || red.exitCode === 0 || !red.output.includes("ERR_ASSERTION"))
     throw new Error("Worker could not demonstrate a failing assertion");
   const commands = [baseline, red];
+  const examples = observed?.map((row) => ({
+    ...row,
+    expected: expected[row.field],
+  }));
+  if (examples)
+    store.event("regression_examples", {
+      session: agent.id,
+      candidate: m.head,
+      revision: m.revision,
+      examples,
+    });
   const checks = files(work, [
     ...p.testFiles,
     ...p.contextFiles.filter((path) => /\.(test|spec)\.[^/]+$/.test(path)),
@@ -192,7 +210,11 @@ export async function workFeature(
   ]);
   let prompt =
     "Implement the smallest change that passes both the new assertion and all earlier tests. In expectedBehavior, summarize what happens on the existing and new example inputs. Preserve input-dependent values and existing behavior outside the failing case. Return complete changed product files. " +
+    (examples
+      ? "Use executedExamples as the source of truth for each call's arguments and expected result. Trace those exact values through your proposed code. "
+      : "") +
     JSON.stringify({
+      executedExamples: examples,
       acceptedSource: files(work, feature.files),
       tests: checks,
       failingCheck: red.output.slice(-1300),
@@ -204,8 +226,9 @@ export async function workFeature(
     commands.push(checked);
     if (!checked.exitCode) break;
     prompt =
-      "Your last edit failed these unchanged tests. Compare the actual failing inputs and expected outputs in the test source to your current implementation. Preserve the baseline branches that already passed. Return a different edit that satisfies all examples. " +
+      "Your last edit failed these unchanged tests. Compare the actual failing inputs and expected outputs to your current implementation. In expectedBehavior, trace which branch your replacement takes for each failing input and the value it returns. Preserve the baseline branches that already passed. Return a different edit that satisfies all examples. " +
       JSON.stringify({
+        executedExamples: examples,
         baseline: Object.fromEntries(
           feature.files.map((p) => [p, existing[p]]),
         ),

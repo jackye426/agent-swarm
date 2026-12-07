@@ -337,6 +337,26 @@ test(
     if (unattended) {
       const history = readEvents();
       assert.equal(history.filter((e) => e.kind === "approve").length, 1);
+      const correction = state.handoffs.find(
+        (h) => h.feature.fixFor === failed.candidate,
+      )!;
+      const examples = history.find(
+        (e) =>
+          e.kind === "regression_examples" &&
+          e.data.session === correction.session &&
+          e.data.candidate === failed.candidate &&
+          e.data.revision === state.approved,
+      )?.data.examples;
+      assert.ok(Array.isArray(examples), "missing executed corrective examples");
+      assert.deepEqual(
+        examples.find((e) => e.field === "afterBooking"),
+        {
+          field: "afterBooking",
+          inputs: { notice: "Booking confirmed", canCancel: true },
+          actual: "",
+          expected: "Booking confirmed",
+        },
+      );
       const afterApproval = history.filter((e) => e.seq > approval.seq);
       const operatorKinds = new Set([
         "approve",
