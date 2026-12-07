@@ -117,6 +117,14 @@ test(
     assert.equal(finding.decisions.at(-1)?.action, "verified");
     assert.equal(finding.decisions.at(-1)?.candidate, m.head);
     assert.ok(item.attempts.some((x) => x.candidate === repair.candidate));
+    const broken = item.validation.find(
+      (v) => v.candidate === failed.candidate && v.role === "cli",
+    )!;
+    assert.equal(broken.candidateFeature, m.milestones[1].features[0].id);
+    assert.equal(
+      item.attempts.find((x) => x.candidate === failed.candidate)?.session,
+      broken.workerSession,
+    );
     const db = new Store(home);
     try {
       const events = db.events();

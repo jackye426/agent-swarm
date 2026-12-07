@@ -126,6 +126,22 @@ export function missionReview(store: Store, assertion?: string) {
       p.contract.assertions
         .filter((a) => !assertion || a.id === assertion)
         .map((a) => {
+          const reports = m.reports.filter(
+            (r) =>
+              r.revision === p.revision && r.results.some((x) => x.id === a.id),
+          );
+          const producers = new Map(
+            m.handoffs
+              .filter((h) => h.revision === p.revision)
+              .map((h) => [h.candidate, h]),
+          );
+          const failedFeatures = new Set(
+            reports
+              .filter((r) =>
+                r.results.some((x) => x.id === a.id && x.verdict === "fail"),
+              )
+              .map((r) => producers.get(r.candidate)?.feature.id),
+          );
           const all = [
             ...p.milestones.flatMap((s) => s.features),
             ...(additions.get(p.revision) ?? []),
@@ -137,15 +153,13 @@ export function missionReview(store: Store, assertion?: string) {
           const features = [
             ...new Map(
               all
-                .filter((f) => f.fulfills.includes(a.id))
+                .filter(
+                  (f) => f.fulfills.includes(a.id) || failedFeatures.has(f.id),
+                )
                 .map((f) => [f.id, f]),
             ).values(),
           ];
           const ids = new Set(features.map((f) => f.id));
-          const reports = m.reports.filter(
-            (r) =>
-              r.revision === p.revision && r.results.some((x) => x.id === a.id),
-          );
           return {
             assertion: a,
             revision: p.revision,
@@ -172,6 +186,8 @@ export function missionReview(store: Store, assertion?: string) {
               role: r.role,
               session: r.session,
               candidate: r.candidate,
+              candidateFeature: producers.get(r.candidate)?.feature.id,
+              workerSession: producers.get(r.candidate)?.session,
               milestone: r.milestone,
               ...r.results.find((x) => x.id === a.id)!,
             })),
