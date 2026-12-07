@@ -6,7 +6,7 @@ import type { Mission } from "./types.ts";
 
 const [action, path, ...args] = process.argv.slice(2);
 const usage =
-  "mission plan DIR LOCAL_REPO BRIEF.md PROJECT.json | status/control/events DIR | answer DIR TEXT | approve/decline DIR REVISION | step DIR [VERSION] | run/pause/resume DIR | revise DIR BRIEF.md | model DIR ROLE MODEL [EFFORT]";
+  "mission plan DIR LOCAL_REPO BRIEF.md PROJECT.json | status/control/events DIR | answer DIR TEXT | approve/decline DIR REVISION | step DIR [VERSION] | run/pause/resume DIR | revalidate DIR REASON | revise DIR BRIEF.md | model DIR ROLE MODEL [EFFORT]";
 function stateLine(m: Mission) {
   return {
     id: m.id,

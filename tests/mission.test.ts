@@ -172,6 +172,34 @@ test("redelivery of a dispatch version does not execute another role", async (t)
   assert.equal((await step(store, m.version)).stage, "worker");
   assert.equal(store.events().length, count);
 });
+test("revalidation records the operator's reason and preserves the candidate and earlier findings", async (t) => {
+  const { store, m } = setup(t);
+  await assert.rejects(
+    control(store, "revalidate", ["reason"]),
+    /under validation/,
+  );
+  m.stage = "correct";
+  m.approved = m.revision;
+  m.reports.push({
+    role: "scrutiny",
+    session: "previous",
+    revision: m.revision,
+    candidate: m.head,
+    milestone: 0,
+    results: [{ id: "CONFIRM", verdict: "fail", observed: "previous finding" }],
+  });
+  store.persist(m, "fixture");
+  await assert.rejects(control(store, "revalidate", []), /reason/);
+  const next = await control(store, "revalidate", [
+    "Verify the observation on the same commit",
+  ]);
+  assert.equal(next.stage, "scrutiny");
+  assert.equal(next.head, m.head);
+  assert.deepEqual(next.reports, m.reports);
+  assert.deepEqual(store.events().at(-1)?.data.args, [
+    "Verify the observation on the same commit",
+  ]);
+});
 function prepare(m: Mission, store: Store) {
   const work = checkout(store.dir, m.head);
   git(work, "commit", "--allow-empty", "-qm", "separate accepted feature");
@@ -246,6 +274,10 @@ test("plans require complete coverage, prior dependencies, named skills and boun
   assert.throws(() => check({ ...feature, dependsOn: ["later"] }), /order/);
   assert.throws(() => check({ ...feature, skill: "unknown" }), /skill/);
   assert.throws(() => check({ ...feature, files: ["other.js"] }), /scope/);
+  assert.throws(
+    () => check({ ...feature, files: ["cancellation.mjs"] }),
+    /scope/,
+  );
   assert.throws(() => check({ ...feature, fulfills: ["other"] }), /assertion/);
   assert.throws(
     () =>

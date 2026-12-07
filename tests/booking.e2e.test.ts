@@ -8,8 +8,9 @@ import {
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { test } from "node:test";
+import { Store } from "../src/store.ts";
 import type { Mission } from "../src/types.ts";
 
 const root = resolve(import.meta.dirname, "..");
@@ -19,27 +20,32 @@ test(
   "an approved booking mission survives restart, discovers a regression in Chromium and repairs it",
   { skip: !live },
   async () => {
-    const dir = mkdtempSync(
-      join(process.env.TASKGRAPH_DEMO_ROOT || tmpdir(), "booking-mission-"),
-    );
+    const resumeHome = process.env.TASKGRAPH_BOOKING_RESUME;
+    const dir = resumeHome
+      ? dirname(resolve(resumeHome))
+      : mkdtempSync(
+          join(process.env.TASKGRAPH_DEMO_ROOT || tmpdir(), "booking-mission-"),
+        );
     const source = join(dir, "source");
-    const home = join(dir, "mission");
+    const home = resumeHome ? resolve(resumeHome) : join(dir, "mission");
     console.log("Booking mission evidence: " + home);
-    cpSync(join(root, "examples/booking/app"), source, { recursive: true });
     const git = (...args: string[]) =>
       execFileSync("git", ["-C", source, ...args], { encoding: "utf8" }).trim();
-    git("init", "-q", "-b", "main");
-    git("add", ".");
-    git(
-      "-c",
-      "user.name=Demo",
-      "-c",
-      "user.email=demo@localhost",
-      "commit",
-      "-qm",
-      "Booking starter",
-    );
-    const original = git("rev-parse", "HEAD");
+    if (!resumeHome) {
+      cpSync(join(root, "examples/booking/app"), source, { recursive: true });
+      git("init", "-q", "-b", "main");
+      git("add", ".");
+      git(
+        "-c",
+        "user.name=Demo",
+        "-c",
+        "user.email=demo@localhost",
+        "commit",
+        "-qm",
+        "Booking starter",
+      );
+    }
+    const original = git("rev-parse", "main");
     async function cli(args: string[], env = {}, code = 0): Promise<Mission> {
       const proc = spawn(
         process.execPath,
@@ -63,14 +69,17 @@ test(
       );
       return result;
     }
-    let state = await cli([
-      "plan",
-      home,
-      source,
-      join(root, "examples/booking/brief.md"),
-      join(root, "examples/booking/project.json"),
-    ]);
-    assert.equal(state.stage, "approval");
+    let state = resumeHome
+      ? await cli(["status", home])
+      : await cli([
+          "plan",
+          home,
+          source,
+          join(root, "examples/booking/brief.md"),
+          join(root, "examples/booking/project.json"),
+        ]);
+    assert.equal(state.base, original);
+    if (!resumeHome) assert.equal(state.stage, "approval");
     assert.deepEqual(
       state.contract.assertions.map((a) => a.visibleText).sort(),
       ["Booking confirmed", "Cancelled"],
@@ -84,10 +93,60 @@ test(
       state.contract.assertions.find((a) => a.id === "CANCEL")?.afterReload,
       true,
     );
-    assert.equal(state.handoffs.length, 0);
-    state = await cli(["approve", home, state.revision]);
-    let restartSeen = false,
-      blockedSeen = false;
+    if (state.stage === "approval") {
+      assert.equal(state.handoffs.length, 0);
+      state = await cli(["approve", home, state.revision]);
+    }
+    assert.equal(state.approved, state.revision);
+    assert.ok(!state.blocked, state.blocked || "");
+    function readEvents() {
+      const store = new Store(home);
+      try {
+        return store.events();
+      } finally {
+        store.close();
+      }
+    }
+    const events = readEvents();
+    const approval = events.find(
+      (e) => e.kind === "approve" && e.data.revision === state.revision,
+    );
+    assert.ok(approval);
+    assert.ok(
+      !events.some(
+        (e) =>
+          e.seq < approval.seq &&
+          e.kind === "session_started" &&
+          e.data.role === "worker",
+      ),
+    );
+    const cancellation = state.handoffs.find(
+      (h) => h.feature.id === state.milestones[1].features[0].id,
+    )?.candidate;
+    const receipt = join(dir, "restart.json");
+    const priorRestart = existsSync(receipt)
+      ? JSON.parse(readFileSync(receipt, "utf8"))
+      : null;
+    let restartSeen =
+      !!cancellation &&
+      (events.some(
+        (e) =>
+          e.kind === "dispatch_interrupted" &&
+          e.data.stage === "scrutiny" &&
+          e.data.candidate === cancellation,
+      ) ||
+        (priorRestart?.candidate === cancellation &&
+          priorRestart.signal === "SIGKILL" &&
+          priorRestart.observedStage === "scrutiny"));
+    const missing = events.find(
+      (e) =>
+        e.kind === "blocked" &&
+        e.data.stage === "browser" &&
+        String(e.data.reason).includes("unavailable-chromium"),
+    );
+    let blockedSeen =
+      !!missing &&
+      events.some((e) => e.kind === "resume" && e.seq > missing.seq);
     for (let n = 0; n < 30 && state.stage !== "complete"; n++) {
       if (!restartSeen && state.milestone === 1 && state.stage === "worker") {
         let committed = "";
@@ -96,8 +155,8 @@ test(
           [join(root, "src/cli.ts"), "run", home],
           { stdio: ["ignore", "pipe", "inherit"] },
         );
-        const closed = new Promise<number | null>((done, reject) => {
-          proc.once("close", done);
+        const closed = new Promise<NodeJS.Signals | null>((done, reject) => {
+          proc.once("close", (_code, signal) => done(signal));
           proc.once("error", reject);
         });
         let lines = "";
@@ -115,11 +174,19 @@ test(
             }
           }
         });
-        await closed;
+        assert.equal(await closed, "SIGKILL");
         state = await cli(["status", home]);
         assert.ok(committed, state.blocked || "missing post-commit checkpoint");
         assert.equal(state.head, committed);
         assert.equal(state.stage, "scrutiny");
+        writeFileSync(
+          receipt,
+          JSON.stringify({
+            candidate: committed,
+            observedStage: state.stage,
+            signal: "SIGKILL",
+          }) + "\n",
+        );
         restartSeen = true;
       }
       if (!blockedSeen && state.stage === "browser") {
@@ -143,7 +210,14 @@ test(
       assert.ok(!state.blocked, state.blocked || "");
     }
     assert.equal(state.stage, "complete");
-    assert.ok(restartSeen && blockedSeen);
+    assert.ok(
+      restartSeen,
+      "missing observed interruption at the cancellation-to-scrutiny boundary",
+    );
+    assert.ok(
+      blockedSeen,
+      "missing browser dependency block and operator resume",
+    );
     const confirmation = state.contract.assertions.find(
       (a) => a.visibleText === "Booking confirmed",
     )!.id;
@@ -243,6 +317,23 @@ test(
         2,
       ),
     );
-    writeFileSync(join(home, "review.json"), JSON.stringify(state, null, 2));
+    writeFileSync(
+      join(home, "review.json"),
+      JSON.stringify(state, null, 2) + "\n",
+    );
+    writeFileSync(
+      join(home, "events.jsonl"),
+      readEvents()
+        .map((event) => JSON.stringify(event))
+        .join("\n") + "\n",
+    );
+    execFileSync("git", [
+      "-C",
+      join(home, "repo.git"),
+      "bundle",
+      "create",
+      join(home, "booking.bundle"),
+      "refs/heads/" + state.branch,
+    ]);
   },
 );

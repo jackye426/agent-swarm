@@ -239,7 +239,7 @@ export async function scrutinize(
       store,
       m,
       "scrutiny",
-      "Independently review the assigned feature and its place in the cumulative change. Judge the current candidate. Report only concrete defects still present against the due assertions. Historical issues fixed later are resolved. Do not edit files.",
+      "Independently review the feature and the cumulative change on the current candidate. A defect requires concrete code evidence that the product behaves incorrectly. Include the affected file and input. Record suggestions for additional tests in coverageNotes. An independent browser validator exercises end-user flows including reloads. The worker suite need not duplicate that validator. Historical issues fixed later are resolved.",
     );
     const review = await reviewer.ask(
       JSON.stringify({
@@ -258,6 +258,7 @@ export async function scrutinize(
       }),
       z.object({
         summary: z.string(),
+        coverageNotes: z.array(z.string()),
         defects: z.array(
           z.object({ id: z.string(), finding: z.string().min(1) }),
         ),
@@ -373,6 +374,7 @@ export async function userTest(
         ? "pass"
         : "fail";
     const observed = JSON.stringify({
+      steps,
       actions: result.actions,
       expected: a.visibleText,
       page: result.page,

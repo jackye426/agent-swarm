@@ -245,29 +245,26 @@ async function correct(store: Store, m: Mission) {
   const product = Object.fromEntries(
     m.project.productFiles.map((p) => [p, readText(work, p, true)]),
   );
-  const feature = await planner.ask(
-    "Create a new uniquely named fix feature. Choose the product file(s) causing the observed problem. fulfills must contain exactly these failed assertion IDs: " +
-      JSON.stringify(required) +
-      ". Only use existing completed feature IDs as dependencies and an available skill.\n" +
+  const completed = m.handoffs
+    .filter((h) => h.revision === m.revision)
+    .map((h) => h.feature.id);
+  const proposal = await planner.ask(
+    "Design a uniquely named corrective feature that resolves the supplied findings. Choose the responsible product files and describe the change and how to verify it. The runner attaches the failed assertion IDs and candidate commit. Use only completed features as dependencies.\n" +
       JSON.stringify({
         contract: m.contract,
+        failedAssertionIds: required,
         findings,
         product,
-        completed: m.handoffs
-          .filter((h) => h.revision === m.revision)
-          .map((h) => h.feature.id),
+        completed,
         skills: Object.keys(m.project.skills),
       }),
-    featureSchema,
+    featureSchema.omit({ fulfills: true }).extend({
+      skill: z.enum(Object.keys(m.project.skills)),
+      files: z.array(z.enum(m.project.productFiles)).min(1),
+      dependsOn: z.array(z.enum(completed)),
+    }),
   );
-  if (feature.files.some((p) => !m.project.productFiles.includes(p)))
-    throw new Error("Correction exceeds the approved project file scope");
-  if (
-    !Object.hasOwn(m.project.skills, feature.skill) ||
-    required.length !== new Set(feature.fulfills).size ||
-    required.some((id) => !feature.fulfills.includes(id))
-  )
-    throw new Error("Corrective feature is not tied to the failed assertions");
+  const feature = { ...proposal, fulfills: required };
   const all = [...m.milestones.flatMap((s) => s.features), ...m.corrections];
   if (
     all.some((f) => f.id === feature.id) ||
@@ -434,6 +431,16 @@ export async function control(store: Store, action: string, args: string[]) {
     } else if (action === "resume") {
       store.db.prepare("DELETE FROM signal WHERE name='pause'").run();
       m.paused = false;
+      m.blocked = null;
+    } else if (action === "revalidate") {
+      if (
+        !["scrutiny", "browser", "correct"].includes(m.stage) ||
+        !args.join(" ").trim()
+      )
+        throw new Error(
+          "Specify a reason while a milestone is under validation or correction",
+        );
+      m.stage = "scrutiny";
       m.blocked = null;
     } else if (action === "answer") {
       if (
