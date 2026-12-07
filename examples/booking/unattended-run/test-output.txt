@@ -2,8 +2,8 @@
 > taskgraph-missions@0.1.0 test:booking:unattended
 > TASKGRAPH_LIVE=1 TASKGRAPH_BOOKING_UNATTENDED=1 node --test tests/booking.e2e.test.ts
 
-Booking mission evidence: /workspace/scratch/unattended-booking-6xnosg3z/booking-mission-StRE2m/mission
-✔ a fresh booking mission discovers and repairs the regression without operator input after approval (846604.450898ms)
+Booking mission evidence: /workspace/scratch/unattended-booking-ro0pbu5q/booking-mission-mgBu2L/mission
+✔ a fresh booking mission discovers and repairs the regression without operator input after approval (823949.87882ms)
 ℹ tests 1
 ℹ suites 0
 ℹ pass 1
@@ -11,4 +11,4 @@ Booking mission evidence: /workspace/scratch/unattended-booking-6xnosg3z/booking
 ℹ cancelled 0
 ℹ skipped 0
 ℹ todo 0
-ℹ duration_ms 846734.463249
+ℹ duration_ms 824083.63609
