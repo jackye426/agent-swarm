@@ -18,6 +18,24 @@ app.stderr.on("data", (part) => {
 app.on("error", (e) => {
   appError = e.message;
 });
+
+async function reloadPage(page) {
+  await page.waitForLoadState("load");
+  const previous = await page.evaluate(() => {
+    const start = performance.timeOrigin;
+    // Let this evaluation return before its document is replaced.
+    setTimeout(() => location.reload(), 0);
+    return start;
+  });
+  await page.waitForFunction(
+    (start) =>
+      performance.timeOrigin !== start &&
+      performance.getEntriesByType("navigation")[0]?.type === "reload" &&
+      document.readyState === "complete",
+    previous,
+  );
+}
+
 let browser;
 try {
   const url = "http://127.0.0.1:4319/";
@@ -61,11 +79,11 @@ try {
         await page
           .getByRole("button", { name: step.target, exact: true })
           .click();
-      else await page.reload();
+      else await reloadPage(page);
       actions.push(step.action + " " + step.target);
     }
     if (afterReload) {
-      await page.reload();
+      await reloadPage(page);
       actions.push("reload to verify persistence");
     }
   } catch (e) {
