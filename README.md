@@ -64,6 +64,8 @@ After an interruption, run `npm run mission -- run DIR` again. The runner reconc
 
 In the recorded booking mission, adding cancellation passed the unit tests and code review. Chromium confirmed that cancellation survived a reload, but found that making a new booking no longer displayed `Booking confirmed`. A corrective worker restored the message, and both validators passed the repaired commit. [Run evidence and screenshots](examples/booking/verified-run/README.md)
 
+The unattended run completed the same milestones and repair after one approval. Replay its three commits with `npm run replay:booking -- examples/booking/unattended-run`. [Unattended run, approval audit and screenshots](examples/booking/unattended-run/README.md)
+
 ### Replay the recorded run
 
 Use Node.js 24+, Git, Linux with working unprivileged Bubblewrap (`bwrap`), and system Chromium under `/usr`. From the repository root, replay the saved browser interactions against each captured commit.
@@ -106,6 +108,8 @@ Configure the local tools and model endpoint, then choose a new private mission 
 The optional `initialFileScopes` field sets the source files each initial assertion may change. Corrective work can use the broader approved source list. `maxModelCalls` caps requests across the mission, and `maxCorrections` caps corrective features per milestone.
 
 For an initial feature with a single assertion, `initialTestFixtures` can name a module that exports `observe()` and declare its result fields. The fixture calls the code under test with fresh data. The worker supplies the expected values. For cancellation, the fixture books a guest, passes the same array to `cancel` and returns both the result and the guest's status in booking history. [Cancellation fixture](examples/booking/app/fixtures/cancel-existing.mjs)
+
+For a corrective feature with a single failed assertion, `correctiveTestFixtures` uses the same format. The booking confirmation fixture reads the app's active cancellation setting and returns the notice before and after booking. [Confirmation fixture](examples/booking/app/fixtures/confirmation-flow.mjs)
 
 ```sh
 npm run mission -- plan /tmp/my-mission /path/to/local/repo brief.md project.json
