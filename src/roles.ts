@@ -66,8 +66,16 @@ export async function workFeature(
     "worker",
     "Implement only your assigned feature using the provided file and check tools. Write tests first. Treat previously passing behaviors as obligations.",
   );
+  const readableModules = [
+    ...new Set([
+      ...feature.files,
+      ...m.handoffs
+        .filter((h) => h.revision === m.revision)
+        .flatMap((h) => h.feature.files),
+    ]),
+  ];
   const existing = files(work, [
-    ...feature.files,
+    ...readableModules,
     ...p.testFiles,
     ...p.contextFiles,
     p.skills[feature.skill],
@@ -105,9 +113,9 @@ export async function workFeature(
   let testPath = "";
   const unusedTestFiles = p.testFiles.filter((path) => !existing[path]);
   const writableTests = unusedTestFiles.length ? unusedTestFiles : p.testFiles;
-  const schema = nodeTestSchema(writableTests, feature.files);
+  const schema = nodeTestSchema(writableTests, readableModules);
   const testInstructions =
-    "Choose real named exports. Supply JavaScript expressions for setup variables, the actual value and the expected value. String literal expressions need JavaScript quotes, for example \"'saved'\". Each setup expression becomes a const initializer. For example, create items with the expression [], then use a call such as add(items, 2) as the actual expression and 2 as its expected expression. The runner emits Node imports and native strict assertions.";
+    "Choose real named exports. Use previously implemented exports to prepare valid inputs when the project provides them. Supply JavaScript expressions for setup variables, the actual value and the expected value. Each setup expression becomes a const initializer. Use native objects and arrays for records. For example, create items with [], then call add(items, 2). String literal expressions need JavaScript quotes, for example \"'saved'\". The runner emits Node imports and native strict assertions.";
   let testPrompt =
     "Design ONE focused failing regression test for your assignment. " +
     testInstructions +
