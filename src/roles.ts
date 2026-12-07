@@ -4,11 +4,17 @@ import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { Agent } from "./agent.ts";
 import { git, readText, writeText } from "./git.ts";
-import { appendNodeTest, nodeTestSchema } from "./node-test.ts";
+import {
+  appendNodeTest,
+  fixtureTestSchema,
+  nodeTestSchema,
+  testFromFixture,
+} from "./node-test.ts";
 import { browserProbe, isolated } from "./sandbox.ts";
 import {
   dueAssertions,
   handoffSchema,
+  initialTestFixture,
   validateResults,
   type Feature,
   type Handoff,
@@ -76,6 +82,7 @@ export async function workFeature(
   feature: Feature,
 ): Promise<Handoff> {
   const p = m.project;
+  const fixture = initialTestFixture(feature, p);
   const agent = new Agent(
     store,
     m,
@@ -95,6 +102,7 @@ export async function workFeature(
     ...p.testFiles,
     ...p.contextFiles,
     p.skills[feature.skill],
+    ...(fixture ? [fixture.module] : []),
   ]);
   const data = {
     operatorGuidance: operatorNote(store, m, "resume"),
@@ -131,15 +139,26 @@ export async function workFeature(
   const unusedTestFiles = p.testFiles.filter((path) => !existing[path]);
   const writableTests = unusedTestFiles.length ? unusedTestFiles : p.testFiles;
   const schema = nodeTestSchema(writableTests, readableModules);
-  const testInstructions =
-    "Choose real named exports. Use previously implemented exports to prepare valid inputs when the project provides them. Supply JavaScript expressions for setup variables, the actual value and the expected value. Each setup expression becomes a const initializer. Use native objects and arrays for records. For example, create items with [], then call add(items, 2). String literal expressions need JavaScript quotes, for example \"'saved'\". The runner emits Node imports and native strict assertions.";
+  const testInstructions = fixture
+    ? "The approved fixture in " +
+      fixture.module +
+      " prepares fresh data and exercises the real product. Give the expected value of each observed field for a correct implementation. Choose the test title and path. The runner will execute the fixture and assert your expectations."
+    : "Choose real named exports. Use previously implemented exports to prepare valid inputs when the project provides them. Supply JavaScript expressions for setup variables, the actual value and the expected value. Each setup expression becomes a const initializer. Use native objects and arrays for records. For example, create items with [], then call add(items, 2). String literal expressions need JavaScript quotes, for example \"'saved'\". The runner emits Node imports and native strict assertions.";
   let testPrompt =
     "Design ONE focused failing regression test for your assignment. " +
     testInstructions +
     "\n" +
     JSON.stringify(data);
   for (let i = 0; i < 3; i++) {
-    const test = await agent.ask(testPrompt, schema);
+    const test = fixture
+      ? testFromFixture(
+          fixture,
+          await agent.ask(
+            testPrompt,
+            fixtureTestSchema(writableTests, fixture),
+          ),
+        )
+      : await agent.ask(testPrompt, schema);
     if (testPath && testPath !== test.path)
       throw new Error("Test revision changed its path");
     let content: string;
@@ -263,6 +282,7 @@ export async function scrutinize(
   for (const h of m.handoffs.filter(
     (h) => h.revision === m.revision && h.milestone === m.milestone,
   )) {
+    const fixture = initialTestFixture(h.feature, m.project);
     const reviewer = new Agent(
       store,
       m,
@@ -282,6 +302,7 @@ export async function scrutinize(
           exit: c.exitCode,
         })),
         tests: h.tests,
+        fixture: fixture ? files(work, [fixture.module]) : undefined,
         skillFeedback: h.skillFeedback,
         checks: check.output.slice(-2500),
       }),

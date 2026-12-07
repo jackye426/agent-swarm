@@ -15,12 +15,17 @@ import type { Mission } from "../src/types.ts";
 
 const root = resolve(import.meta.dirname, "..");
 const live = process.env.TASKGRAPH_LIVE === "1";
+const unattended = process.env.TASKGRAPH_BOOKING_UNATTENDED === "1";
 
 test(
-  "an approved booking mission survives restart, discovers a regression in Chromium and repairs it",
+  unattended
+    ? "a fresh booking mission discovers and repairs the regression without operator input after approval"
+    : "an approved booking mission survives restart, discovers a regression in Chromium and repairs it",
   { skip: !live },
   async () => {
     const resumeHome = process.env.TASKGRAPH_BOOKING_RESUME;
+    if (unattended)
+      assert.ok(!resumeHome, "An unattended run requires a fresh mission");
     const dir = resumeHome
       ? dirname(resolve(resumeHome))
       : mkdtempSync(
@@ -61,7 +66,15 @@ test(
         proc.on("error", reject);
         proc.on("close", done);
       });
-      const result = JSON.parse(Buffer.concat(output).toString());
+      const stdout = Buffer.concat(output).toString();
+      const result = JSON.parse(
+        args[0] === "run"
+          ? stdout
+              .split("\n")
+              .filter((line) => !line.startsWith('{"checkpoint":'))
+              .join("\n")
+          : stdout,
+      );
       assert.equal(
         status,
         code,
@@ -88,6 +101,15 @@ test(
     assert.deepEqual(
       state.milestones.map((s) => s.features.map((f) => f.files)),
       [[["booking.mjs"]], [["cancellation.mjs"]]],
+    );
+    assert.deepEqual(
+      state.milestones.map((s) => s.features.map((f) => f.fulfills)),
+      [[["CONFIRM"]], [["CANCEL"]]],
+    );
+    assert.ok(
+      state.milestones[1].features[0].dependsOn.includes(
+        state.milestones[0].features[0].id,
+      ),
     );
     assert.equal(
       state.contract.assertions.find((a) => a.id === "CANCEL")?.afterReload,
@@ -120,105 +142,112 @@ test(
           e.data.role === "worker",
       ),
     );
-    const cancellation = state.handoffs.find(
-      (h) => h.feature.id === state.milestones[1].features[0].id,
-    )?.candidate;
-    const receipt = join(dir, "restart.json");
-    const priorRestart = existsSync(receipt)
-      ? JSON.parse(readFileSync(receipt, "utf8"))
-      : null;
-    let restartSeen =
-      !!cancellation &&
-      (events.some(
+    if (unattended) {
+      state = await cli(["run", home]);
+    } else {
+      const cancellation = state.handoffs.find(
+        (h) => h.feature.id === state.milestones[1].features[0].id,
+      )?.candidate;
+      const receipt = join(dir, "restart.json");
+      const priorRestart = existsSync(receipt)
+        ? JSON.parse(readFileSync(receipt, "utf8"))
+        : null;
+      let restartSeen =
+        !!cancellation &&
+        (events.some(
+          (e) =>
+            e.kind === "dispatch_interrupted" &&
+            e.data.stage === "scrutiny" &&
+            e.data.candidate === cancellation,
+        ) ||
+          (priorRestart?.candidate === cancellation &&
+            priorRestart.signal === "SIGKILL" &&
+            priorRestart.observedStage === "scrutiny"));
+      const missing = events.find(
         (e) =>
-          e.kind === "dispatch_interrupted" &&
-          e.data.stage === "scrutiny" &&
-          e.data.candidate === cancellation,
-      ) ||
-        (priorRestart?.candidate === cancellation &&
-          priorRestart.signal === "SIGKILL" &&
-          priorRestart.observedStage === "scrutiny"));
-    const missing = events.find(
-      (e) =>
-        e.kind === "blocked" &&
-        e.data.stage === "browser" &&
-        String(e.data.reason).includes("unavailable-chromium"),
-    );
-    let blockedSeen =
-      !!missing &&
-      events.some((e) => e.kind === "resume" && e.seq > missing.seq);
-    for (let n = 0; n < 30 && state.stage !== "complete"; n++) {
-      if (!restartSeen && state.milestone === 1 && state.stage === "worker") {
-        let committed = "";
-        const proc = spawn(
-          process.execPath,
-          [join(root, "src/cli.ts"), "run", home],
-          { stdio: ["ignore", "pipe", "inherit"] },
-        );
-        const closed = new Promise<NodeJS.Signals | null>((done, reject) => {
-          proc.once("close", (_code, signal) => done(signal));
-          proc.once("error", reject);
-        });
-        let lines = "";
-        proc.stdout.on("data", (chunk) => {
-          lines += chunk;
-          while (lines.includes("\n")) {
-            const i = lines.indexOf("\n"),
-              line = lines.slice(0, i);
-            lines = lines.slice(i + 1);
-            if (!line.startsWith('{"checkpoint":')) continue;
-            const { checkpoint } = JSON.parse(line);
-            if (checkpoint.stage === "scrutiny" && !checkpoint.blocked) {
-              committed = checkpoint.head;
-              proc.kill("SIGKILL");
-            }
-          }
-        });
-        const signal = await closed;
-        state = await cli(["status", home]);
-        assert.ok(committed, state.blocked || "missing post-commit checkpoint");
-        assert.equal(signal, "SIGKILL");
-        assert.equal(state.head, committed);
-        assert.equal(state.stage, "scrutiny");
-        writeFileSync(
-          receipt,
-          JSON.stringify({
-            candidate: committed,
-            observedStage: state.stage,
-            signal: "SIGKILL",
-          }) + "\n",
-        );
-        restartSeen = true;
-      }
-      if (!blockedSeen && state.stage === "browser") {
-        state = await cli(
-          ["step", home],
-          { TASKGRAPH_CHROMIUM: join(dir, "unavailable-chromium") },
-          2,
-        );
-        assert.match(state.blocked || "", /chromium|browser/i);
-        assert.equal(state.stage, "browser");
-        state = await cli(["resume", home]);
-        blockedSeen = true;
-      }
-      state = await cli(["step", home]);
-      console.log(
-        state.stage,
-        state.milestone,
-        state.head.slice(0, 8),
-        state.blocked || "",
+          e.kind === "blocked" &&
+          e.data.stage === "browser" &&
+          String(e.data.reason).includes("unavailable-chromium"),
       );
-      assert.ok(!state.blocked, state.blocked || "");
+      let blockedSeen =
+        !!missing &&
+        events.some((e) => e.kind === "resume" && e.seq > missing.seq);
+      for (let n = 0; n < 30 && state.stage !== "complete"; n++) {
+        if (!restartSeen && state.milestone === 1 && state.stage === "worker") {
+          let committed = "";
+          const proc = spawn(
+            process.execPath,
+            [join(root, "src/cli.ts"), "run", home],
+            { stdio: ["ignore", "pipe", "inherit"] },
+          );
+          const closed = new Promise<NodeJS.Signals | null>((done, reject) => {
+            proc.once("close", (_code, signal) => done(signal));
+            proc.once("error", reject);
+          });
+          let lines = "";
+          proc.stdout.on("data", (chunk) => {
+            lines += chunk;
+            while (lines.includes("\n")) {
+              const i = lines.indexOf("\n"),
+                line = lines.slice(0, i);
+              lines = lines.slice(i + 1);
+              if (!line.startsWith('{"checkpoint":')) continue;
+              const { checkpoint } = JSON.parse(line);
+              if (checkpoint.stage === "scrutiny" && !checkpoint.blocked) {
+                committed = checkpoint.head;
+                proc.kill("SIGKILL");
+              }
+            }
+          });
+          const signal = await closed;
+          state = await cli(["status", home]);
+          assert.ok(
+            committed,
+            state.blocked || "missing post-commit checkpoint",
+          );
+          assert.equal(signal, "SIGKILL");
+          assert.equal(state.head, committed);
+          assert.equal(state.stage, "scrutiny");
+          writeFileSync(
+            receipt,
+            JSON.stringify({
+              candidate: committed,
+              observedStage: state.stage,
+              signal: "SIGKILL",
+            }) + "\n",
+          );
+          restartSeen = true;
+        }
+        if (!blockedSeen && state.stage === "browser") {
+          state = await cli(
+            ["step", home],
+            { TASKGRAPH_CHROMIUM: join(dir, "unavailable-chromium") },
+            2,
+          );
+          assert.match(state.blocked || "", /chromium|browser/i);
+          assert.equal(state.stage, "browser");
+          state = await cli(["resume", home]);
+          blockedSeen = true;
+        }
+        state = await cli(["step", home]);
+        console.log(
+          state.stage,
+          state.milestone,
+          state.head.slice(0, 8),
+          state.blocked || "",
+        );
+        assert.ok(!state.blocked, state.blocked || "");
+      }
+      assert.ok(
+        restartSeen,
+        "missing observed interruption at the cancellation-to-scrutiny boundary",
+      );
+      assert.ok(
+        blockedSeen,
+        "missing browser dependency block and operator resume",
+      );
     }
     assert.equal(state.stage, "complete");
-    assert.ok(
-      restartSeen,
-      "missing observed interruption at the cancellation-to-scrutiny boundary",
-    );
-    assert.ok(
-      blockedSeen,
-      "missing browser dependency block and operator resume",
-    );
     const confirmation = state.contract.assertions.find(
       (a) => a.visibleText === "Booking confirmed",
     )!.id;
@@ -305,6 +334,45 @@ test(
     );
     assert.equal(new Set(sessions).size, sessions.length);
     assert.equal(git("rev-parse", "main"), original);
+    if (unattended) {
+      const history = readEvents();
+      assert.equal(history.filter((e) => e.kind === "approve").length, 1);
+      const afterApproval = history.filter((e) => e.seq > approval.seq);
+      const operatorKinds = new Set([
+        "approve",
+        "decline",
+        "answer",
+        "revise",
+        "model",
+        "pause_requested",
+        "paused",
+        "resume",
+        "revalidate",
+      ]);
+      const controls = afterApproval.filter((e) => operatorKinds.has(e.kind));
+      const blockers = afterApproval.filter((e) =>
+        ["blocked", "clarification_requested", "dispatch_interrupted"].includes(
+          e.kind,
+        ),
+      );
+      assert.deepEqual(controls, [], "post-approval operator actions");
+      assert.deepEqual(blockers, [], "blocked or interrupted dispatches");
+      writeFileSync(
+        join(home, "unattended.json"),
+        JSON.stringify(
+          {
+            mission: state.id,
+            revision: state.revision,
+            approvalEvent: approval.seq,
+            finalCommit: state.head,
+            postApprovalOperatorEvents: controls.length,
+            blockedOrInterruptedDispatches: blockers.length,
+          },
+          null,
+          2,
+        ) + "\n",
+      );
+    }
     writeFileSync(
       join(dir, "result.json"),
       JSON.stringify(

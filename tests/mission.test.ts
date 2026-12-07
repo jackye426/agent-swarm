@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import { test, type TestContext } from "node:test";
 import {
   cpSync,
@@ -11,7 +11,12 @@ import {
 import { join, resolve } from "node:path";
 import { tmpdir } from "node:os";
 import { checkout, git, safePath } from "../src/git.ts";
-import { appendNodeTest, nodeTestSchema } from "../src/node-test.ts";
+import {
+  appendNodeTest,
+  fixtureTestSchema,
+  nodeTestSchema,
+  testFromFixture,
+} from "../src/node-test.ts";
 import {
   control,
   initialize,
@@ -23,6 +28,7 @@ import { Store } from "../src/store.ts";
 import {
   currentReport,
   dueAssertions,
+  initialTestFixture,
   validatePlan,
   validateResults,
   type Feature,
@@ -380,4 +386,111 @@ test("native test scaffolding binds the declared exports and keeps earlier tests
     env: { PATH: process.env.PATH },
   });
   assert.match(result, /pass 2/);
+});
+
+test("the cancellation fixture passes the same fresh, booked array to the product and leaves verdicts to the worker", (t) => {
+  const { home, m } = setup(t);
+  const work = join(home, "work");
+  const path = "test/cancellation.test.mjs";
+  const cancelFeature = { ...feature, fulfills: ["CANCEL"] };
+  const fixture = initialTestFixture(cancelFeature, m.project)!;
+  assert.equal(
+    initialTestFixture(
+      { ...cancelFeature, fixFor: "failed-candidate" },
+      m.project,
+    ),
+    undefined,
+  );
+  const schema = fixtureTestSchema([path], fixture);
+  const proposal = {
+    path,
+    title: "the existing booking is cancelled",
+    expected: { cancelled: true, historyStatus: "Cancelled" },
+  };
+  assert.throws(() =>
+    schema.parse({
+      ...proposal,
+      setup: [{ name: "rows", expression: "[].push({})" }],
+    }),
+  );
+  assert.throws(() =>
+    schema.parse({
+      ...proposal,
+      expected: { cancelled: 1, historyStatus: "Cancelled" },
+    }),
+  );
+  assert.throws(() =>
+    schema.parse({ ...proposal, expected: { cancelled: true } }),
+  );
+  const generated = testFromFixture(fixture, schema.parse(proposal));
+  const once = appendNodeTest("", generated);
+  writeFileSync(
+    join(work, path),
+    appendNodeTest(once, {
+      ...generated,
+      title: "a second guest gets a separate fixture",
+    }),
+  );
+  const check = () =>
+    spawnSync(process.execPath, ["--test", path], {
+      cwd: work,
+      encoding: "utf8",
+      env: { PATH: process.env.PATH },
+    });
+  const unprepared = check();
+  assert.equal(unprepared.status, 1);
+  assert.match(unprepared.stdout, /requires one booked record/);
+  assert.doesNotMatch(unprepared.stdout, /ERR_ASSERTION/);
+  writeFileSync(
+    join(work, "booking.mjs"),
+    `export let last;
+export function book(rows, name) {
+  if (!Array.isArray(rows) || rows.length || rows === last) throw new Error("expected fresh array");
+  last = rows;
+  rows.push({ name, status: "Booked" });
+  return "Booking confirmed";
+}`,
+  );
+  const red = check();
+  assert.equal(red.status, 1);
+  assert.match(red.stdout, /ERR_ASSERTION/);
+  writeFileSync(
+    join(work, "cancellation.mjs"),
+    `import { last } from "./booking.mjs";
+export function cancel(rows, name) {
+  if (rows !== last || rows[0].name !== name) throw new Error("wrong cancellation fixture");
+  rows[0].status = "Cancelled";
+  return true;
+}`,
+  );
+  const green = check();
+  assert.equal(green.status, 0, green.stdout + green.stderr);
+  assert.match(green.stdout, /pass 2/);
+});
+
+test("a configured fixture is present at initialization and outside worker edit scopes", (t) => {
+  const { home, source, m } = setup(t);
+  const config = join(home, "fixture-manifest.json");
+  const fixture = m.project.initialTestFixtures!.CANCEL;
+  const create = (module: string) => {
+    writeFileSync(
+      config,
+      JSON.stringify({
+        ...m.project,
+        initialTestFixtures: { CANCEL: { ...fixture, module } },
+      }),
+    );
+    return initialize(
+      join(home, "other-mission"),
+      source,
+      join(example, "brief.md"),
+      config,
+    );
+  };
+  assert.throws(() => create("cancellation.mjs"), /Duplicate project path/);
+  assert.throws(
+    () => create("test/cancellation.test.mjs"),
+    /Duplicate project path/,
+  );
+  assert.throws(() => create("fixtures/missing.mjs"), /ENOENT/);
 });

@@ -6,12 +6,25 @@ const path = z
   .string()
   .regex(/^(?!.*(?:^|\/)\.)[A-Za-z0-9_-][A-Za-z0-9_.\/-]*$/)
   .refine((p) => !p.includes("//") && !p.endsWith("/"));
+const testFixtureSchema = z
+  .object({
+    module: path,
+    observations: z
+      .record(id, z.enum(["boolean", "number", "string"]))
+      .refine(
+        (fields) => Object.keys(fields).length > 0,
+        "A fixture needs observable fields",
+      ),
+  })
+  .strict();
+export type TestFixture = z.infer<typeof testFixtureSchema>;
 export const projectSchema = z
   .object({
     productFiles: z.array(path).min(1),
     testFiles: z.array(path).min(1),
     contextFiles: z.array(path),
     initialFileScopes: z.record(id, z.array(path).min(1)).optional(),
+    initialTestFixtures: z.record(id, testFixtureSchema).optional(),
     skills: z.record(id, path),
     check: z.array(text).min(1),
     start: z.array(text).min(1),
@@ -45,6 +58,17 @@ export type Feature = z.infer<typeof featureSchema> & {
   fixFor?: string;
   milestoneIndex?: number;
 };
+export function initialTestFixture(feature: Feature, project: Project) {
+  const [id] = feature.fulfills;
+  const fixtures = project.initialTestFixtures;
+  if (
+    !feature.fixFor &&
+    feature.fulfills.length === 1 &&
+    fixtures &&
+    Object.hasOwn(fixtures, id)
+  )
+    return fixtures[id];
+}
 export const decompositionSchema = z.object({
   milestones: z
     .array(

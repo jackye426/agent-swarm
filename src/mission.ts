@@ -31,12 +31,18 @@ export function initialize(
   config: string,
 ) {
   const project = projectSchema.parse(JSON.parse(readFileSync(config, "utf8")));
+  const fixtureModules = [
+    ...new Set(
+      Object.values(project.initialTestFixtures ?? {}).map((f) => f.module),
+    ),
+  ];
   unique(
     [
       ...project.productFiles,
       ...project.testFiles,
       ...project.contextFiles,
       ...Object.values(project.skills),
+      ...fixtureModules,
     ],
     "project path",
   );
@@ -63,6 +69,7 @@ export function initialize(
     for (const path of [
       ...project.contextFiles,
       ...Object.values(project.skills),
+      ...fixtureModules,
     ])
       readText(work, path);
     store = new Store(dir, true);

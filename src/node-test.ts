@@ -1,6 +1,7 @@
 import { posix } from "node:path";
 import { Script } from "node:vm";
 import { z } from "zod";
+import type { TestFixture } from "./types.ts";
 
 const binding = z.string().regex(/^[A-Za-z_$][A-Za-z0-9_$]*$/);
 const expression = z.string().min(1);
@@ -24,6 +25,40 @@ export function nodeTestSchema(paths: string[], modules: string[]) {
       )
       .min(1),
   });
+}
+
+const scalar = { boolean: z.boolean(), number: z.number(), string: z.string() };
+
+export function fixtureTestSchema(paths: string[], fixture: TestFixture) {
+  const fields = Object.fromEntries(
+    Object.entries(fixture.observations).map(([key, type]) => [
+      key,
+      scalar[type],
+    ]),
+  );
+  return z
+    .object({
+      path: z.enum(paths),
+      title: z.string().min(1),
+      expected: z.object(fields).strict(),
+    })
+    .strict();
+}
+
+export function testFromFixture(
+  fixture: TestFixture,
+  test: z.infer<ReturnType<typeof fixtureTestSchema>>,
+): z.infer<ReturnType<typeof nodeTestSchema>> {
+  return {
+    path: test.path,
+    title: test.title,
+    imports: [{ module: fixture.module, names: ["observe"] }],
+    setup: [{ name: "observed", expression: "await observe()" }],
+    assertions: Object.entries(test.expected).map(([key, value]) => ({
+      actualExpression: "observed[" + JSON.stringify(key) + "]",
+      expectedExpression: JSON.stringify(value),
+    })),
+  };
 }
 
 export function appendNodeTest(

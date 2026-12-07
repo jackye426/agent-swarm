@@ -4,6 +4,12 @@
     "CONFIRM": ["booking.mjs"],
     "CANCEL": ["cancellation.mjs"]
   },
+  "initialTestFixtures": {
+    "CANCEL": {
+      "module": "fixtures/cancel-existing.mjs",
+      "observations": { "cancelled": "boolean", "historyStatus": "string" }
+    }
+  },
   "testFiles": [
     "test/booking.test.mjs",
     "test/cancellation.test.mjs",
