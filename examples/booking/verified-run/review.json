@@ -1,0 +1,453 @@
+{
+  "id": "cadca215-d9be-4ca1-a0d3-42183e1eb34c",
+  "branch": "mission/cadca215-d9be-4ca1-a0d3-42183e1eb34c",
+  "base": "c6c7d9eee52406af1540cbb749c709ce95a7040e",
+  "proposalBase": "c6c7d9eee52406af1540cbb749c709ce95a7040e",
+  "head": "611d95d73b2c66035eb3371034eb8e4f15acf30a",
+  "version": 18,
+  "brief": "Build two ordered milestones in the supplied fictional booking app. A visitor enters a name and chooses Book. The booking is recorded and the exact visible confirmation is \"Booking confirmed\". Then enable cancellation of an existing booking through Cancel booking. The history must show the exact status \"Cancelled\", including after reloading. Existing booking confirmation must keep working. Use one product feature per milestone, with the second dependent on the first. The booking feature owns booking.mjs and the cancellation feature owns cancellation.mjs. Presentation fixes can be scoped separately. Use assertion IDs CONFIRM and CANCEL respectively. No accounts or external services.",
+  "project": {
+    "productFiles": [
+      "booking.mjs",
+      "cancellation.mjs",
+      "confirmation-view.mjs"
+    ],
+    "testFiles": [
+      "test/booking.test.mjs",
+      "test/cancellation.test.mjs",
+      "test/confirmation-view.test.mjs"
+    ],
+    "contextFiles": [
+      "AGENTS.md",
+      "test/starter.test.mjs"
+    ],
+    "initialFileScopes": {
+      "CONFIRM": [
+        "booking.mjs"
+      ],
+      "CANCEL": [
+        "cancellation.mjs"
+      ]
+    },
+    "skills": {
+      "node-feature": "skills/node-feature.md"
+    },
+    "check": [
+      "node",
+      "--test"
+    ],
+    "start": [
+      "node",
+      "app.mjs"
+    ],
+    "userGuide": "The form has a textbox labelled Name and a button named Book. Each scenario starts with no bookings. Create a booking to reveal its Cancel booking button. History is on the same page. Reload to check saved history.",
+    "maxCorrections": 3,
+    "maxModelCalls": 80
+  },
+  "stage": "complete",
+  "blocked": null,
+  "paused": false,
+  "revision": "122f692689d19ee4295bc397f66b64651435b58e37fe86de9fe2a1e6ed7a5956",
+  "approved": "122f692689d19ee4295bc397f66b64651435b58e37fe86de9fe2a1e6ed7a5956",
+  "contract": {
+    "assertions": [
+      {
+        "id": "CONFIRM",
+        "outcome": "A visitor enters a name and clicks Book, and the page displays the exact visible confirmation 'Booking confirmed'",
+        "visibleText": "Booking confirmed",
+        "afterReload": false
+      },
+      {
+        "id": "CANCEL",
+        "outcome": "A visitor selects Cancel booking for an existing booking, and the booking history shows the exact status 'Cancelled', including after reloading",
+        "visibleText": "Cancelled",
+        "afterReload": true
+      }
+    ]
+  },
+  "milestones": [
+    {
+      "id": "milestone-1",
+      "title": "Implement booking functionality",
+      "features": [
+        {
+          "id": "BOOKING_FEATURE",
+          "description": "Allow a visitor to enter a name and click Book, which records the booking and displays the exact confirmation message 'Booking confirmed'.",
+          "skill": "node-feature",
+          "fulfills": [
+            "CONFIRM"
+          ],
+          "dependsOn": [],
+          "files": [
+            "booking.mjs"
+          ],
+          "expectedBehavior": "The booking is added to the array of records with the status 'Booked', and the view displays 'Booking confirmed' when the booking is successful.",
+          "verificationSteps": "1. Enter a name and click Book. 2. Verify the page displays 'Booking confirmed' as the visible text. 3. Confirm the booking record is added to the array of bookings. 4. After reload, the confirmation message remains visible."
+        }
+      ]
+    },
+    {
+      "id": "milestone-2",
+      "title": "Enable booking cancellation with status update",
+      "features": [
+        {
+          "id": "CANCEL_FEATURE",
+          "description": "Allow a visitor to select 'Cancel booking' for an existing booking, which updates the booking status to 'Cancelled' and reflects this in the history after reload.",
+          "skill": "node-feature",
+          "fulfills": [
+            "CANCEL"
+          ],
+          "dependsOn": [
+            "BOOKING_FEATURE"
+          ],
+          "files": [
+            "cancellation.mjs"
+          ],
+          "expectedBehavior": "The cancellation function updates the existing booking record in place to have status 'Cancelled', returns true, and the history displays 'Cancelled' after reload.",
+          "verificationSteps": "1. First, book a new booking using the booking feature. 2. Select 'Cancel booking' for that booking. 3. Verify the booking status in the history changes to 'Cancelled'. 4. After reload, the status remains 'Cancelled' in the booking history."
+        }
+      ]
+    }
+  ],
+  "milestone": 1,
+  "corrections": [
+    {
+      "id": "FIX_CONFIRM_TEXT_DISPLAY",
+      "description": "Ensures that after a successful booking, the visible confirmation text accurately displays 'Booking confirmed' on the page, without being overridden by the confirmation-view logic when cancellation is possible.",
+      "skill": "node-feature",
+      "dependsOn": [
+        "BOOKING_FEATURE",
+        "CANCEL_FEATURE"
+      ],
+      "files": [
+        "booking.mjs",
+        "confirmation-view.mjs"
+      ],
+      "expectedBehavior": "When a visitor enters a name and clicks 'Book', the page displays the visible text 'Booking confirmed' immediately and retains it after page reload, even if cancellation is available.",
+      "verificationSteps": "1. Enter 'Alice' in the Name field and click 'Book'.\n2. Verify the page displays the visible text 'Booking confirmed' in the confirmation section.\n3. Reload the page and confirm the text 'Booking confirmed' is still visible.\n4. Ensure the confirmation text is not suppressed or replaced by the confirmation-view logic due to the presence of cancellation capability.",
+      "fulfills": [
+        "CONFIRM"
+      ],
+      "fixFor": "02adbfc142889ee9a9b3eaa2f3531f0e538dbcd7",
+      "milestoneIndex": 1
+    }
+  ],
+  "handoffs": [
+    {
+      "outcome": "success",
+      "completed": "Implemented the `book` function in `booking.mjs` to add a new booking record with the name and status 'Booked' to the array and return the confirmation message 'Booking confirmed'. The function correctly handles the input and preserves existing behavior, including the view displaying the message when the booking is successful.",
+      "remaining": [],
+      "issues": [],
+      "skillFeedback": {
+        "followed": true,
+        "deviations": [],
+        "suggestions": []
+      },
+      "mission": "cadca215-d9be-4ca1-a0d3-42183e1eb34c",
+      "feature": {
+        "id": "BOOKING_FEATURE",
+        "description": "Allow a visitor to enter a name and click Book, which records the booking and displays the exact confirmation message 'Booking confirmed'.",
+        "skill": "node-feature",
+        "fulfills": [
+          "CONFIRM"
+        ],
+        "dependsOn": [],
+        "files": [
+          "booking.mjs"
+        ],
+        "expectedBehavior": "The booking is added to the array of records with the status 'Booked', and the view displays 'Booking confirmed' when the booking is successful.",
+        "verificationSteps": "1. Enter a name and click Book. 2. Verify the page displays 'Booking confirmed' as the visible text. 3. Confirm the booking record is added to the array of bookings. 4. After reload, the confirmation message remains visible."
+      },
+      "milestone": 0,
+      "revision": "122f692689d19ee4295bc397f66b64651435b58e37fe86de9fe2a1e6ed7a5956",
+      "base": "c6c7d9eee52406af1540cbb749c709ce95a7040e",
+      "candidate": "5b80d0477f1671966b6bba127a62bf9a270027ed",
+      "session": "345f67dd-2429-4b12-b52d-c3cdece714ec",
+      "commands": [
+        {
+          "command": [
+            "node",
+            "--test"
+          ],
+          "exitCode": 0,
+          "output": "✔ a new visit has no notice (0.97666ms)\n✔ a successful booking displays its notice before cancellation is enabled (0.183221ms)\nℹ tests 2\nℹ suites 0\nℹ pass 2\nℹ fail 0\nℹ cancelled 0\nℹ skipped 0\nℹ todo 0\nℹ duration_ms 110.822458\n"
+        },
+        {
+          "command": [
+            "node",
+            "--test"
+          ],
+          "exitCode": 1,
+          "output": "✖ A visitor enters a name and clicks Book, which records the booking and displays 'Booking confirmed' (2.076847ms)\n✔ a new visit has no notice (0.908347ms)\n✔ a successful booking displays its notice before cancellation is enabled (0.204511ms)\nℹ tests 3\nℹ suites 0\nℹ pass 2\nℹ fail 1\nℹ cancelled 0\nℹ skipped 0\nℹ todo 0\nℹ duration_ms 105.086876\n\n✖ failing tests:\n\ntest at test/booking.test.mjs:6:3\n✖ A visitor enters a name and clicks Book, which records the booking and displays 'Booking confirmed' (2.076847ms)\n  AssertionError [ERR_ASSERTION]: Expected values to be strictly deep-equal:\n  + actual - expected\n  \n  + ''\n  - 'Booking confirmed'\n  \n      at TestContext.<anonymous> (file:///app/test/booking.test.mjs:10:12)\n      at Test.runInAsyncScope (node:async_hooks:227:14)\n      at Test.run (node:internal/test_runner/test:1402:25)\n      at Test.start (node:internal/test_runner/test:1262:17)\n      at startSubtestAfterBootstrap (node:internal/test_runner/harness:387:17) {\n    generatedMessage: true,\n    code: 'ERR_ASSERTION',\n    actual: '',\n    expected: 'Booking confirmed',\n    operator: 'deepStrictEqual',\n    diff: 'simple'\n  }\n"
+        },
+        {
+          "command": [
+            "node",
+            "--test"
+          ],
+          "exitCode": 0,
+          "output": "✔ A visitor enters a name and clicks Book, which records the booking and displays 'Booking confirmed' (1.209424ms)\n✔ a new visit has no notice (0.97604ms)\n✔ a successful booking displays its notice before cancellation is enabled (0.171973ms)\nℹ tests 3\nℹ suites 0\nℹ pass 3\nℹ fail 0\nℹ cancelled 0\nℹ skipped 0\nℹ todo 0\nℹ duration_ms 108.500956\n"
+        }
+      ],
+      "tests": [
+        "test/booking.test.mjs"
+      ]
+    },
+    {
+      "outcome": "success",
+      "completed": "Implemented the `cancel` function in `cancellation.mjs` to update the status of an existing booking to 'Cancelled' in place when the name matches, and return `true`. Enabled `canCancel` to `true` to allow the cancellation UI to be visible and functional. Verified that the test passes by ensuring the booking status is correctly updated and the return value is `true`.",
+      "remaining": [],
+      "issues": [],
+      "skillFeedback": {
+        "followed": true,
+        "deviations": [],
+        "suggestions": []
+      },
+      "mission": "cadca215-d9be-4ca1-a0d3-42183e1eb34c",
+      "feature": {
+        "id": "CANCEL_FEATURE",
+        "description": "Allow a visitor to select 'Cancel booking' for an existing booking, which updates the booking status to 'Cancelled' and reflects this in the history after reload.",
+        "skill": "node-feature",
+        "fulfills": [
+          "CANCEL"
+        ],
+        "dependsOn": [
+          "BOOKING_FEATURE"
+        ],
+        "files": [
+          "cancellation.mjs"
+        ],
+        "expectedBehavior": "The cancellation function updates the existing booking record in place to have status 'Cancelled', returns true, and the history displays 'Cancelled' after reload.",
+        "verificationSteps": "1. First, book a new booking using the booking feature. 2. Select 'Cancel booking' for that booking. 3. Verify the booking status in the history changes to 'Cancelled'. 4. After reload, the status remains 'Cancelled' in the booking history."
+      },
+      "milestone": 1,
+      "revision": "122f692689d19ee4295bc397f66b64651435b58e37fe86de9fe2a1e6ed7a5956",
+      "base": "5b80d0477f1671966b6bba127a62bf9a270027ed",
+      "candidate": "02adbfc142889ee9a9b3eaa2f3531f0e538dbcd7",
+      "session": "62569538-bf3e-438b-af77-55812844d326",
+      "commands": [
+        {
+          "command": [
+            "node",
+            "--test"
+          ],
+          "exitCode": 0,
+          "output": "✔ A visitor enters a name and clicks Book, which records the booking and displays 'Booking confirmed' (8.584759ms)\n✔ a new visit has no notice (1.24095ms)\n✔ a successful booking displays its notice before cancellation is enabled (0.260943ms)\nℹ tests 3\nℹ suites 0\nℹ pass 3\nℹ fail 0\nℹ cancelled 0\nℹ skipped 0\nℹ todo 0\nℹ duration_ms 177.761526\n"
+        },
+        {
+          "command": [
+            "node",
+            "--test"
+          ],
+          "exitCode": 1,
+          "output": "✔ A visitor enters a name and clicks Book, which records the booking and displays 'Booking confirmed' (1.149629ms)\n✖ A visitor selects Cancel booking for an existing booking, and the booking history shows the exact status 'Cancelled', including after reloading (1.795633ms)\n✔ a new visit has no notice (0.840843ms)\n✔ a successful booking displays its notice before cancellation is enabled (0.277149ms)\nℹ tests 4\nℹ suites 0\nℹ pass 3\nℹ fail 1\nℹ cancelled 0\nℹ skipped 0\nℹ todo 0\nℹ duration_ms 128.202922\n\n✖ failing tests:\n\ntest at test/cancellation.test.mjs:7:3\n✖ A visitor selects Cancel booking for an existing booking, and the booking history shows the exact status 'Cancelled', including after reloading (1.795633ms)\n  AssertionError [ERR_ASSERTION]: Expected values to be strictly deep-equal:\n  \n  false !== true\n  \n      at TestContext.<anonymous> (file:///app/test/cancellation.test.mjs:12:12)\n      at Test.runInAsyncScope (node:async_hooks:227:14)\n      at Test.run (node:internal/test_runner/test:1402:25)\n      at Test.start (node:internal/test_runner/test:1262:17)\n      at startSubtestAfterBootstrap (node:internal/test_runner/harness:387:17) {\n    generatedMessage: true,\n    code: 'ERR_ASSERTION',\n    actual: false,\n    expected: true,\n    operator: 'deepStrictEqual',\n    diff: 'simple'\n  }\n"
+        },
+        {
+          "command": [
+            "node",
+            "--test"
+          ],
+          "exitCode": 0,
+          "output": "✔ A visitor enters a name and clicks Book, which records the booking and displays 'Booking confirmed' (1.448928ms)\n✔ A visitor selects Cancel booking for an existing booking, and the booking history shows the exact status 'Cancelled', including after reloading (0.88743ms)\n✔ a new visit has no notice (1.031662ms)\n✔ a successful booking displays its notice before cancellation is enabled (0.126837ms)\nℹ tests 4\nℹ suites 0\nℹ pass 4\nℹ fail 0\nℹ cancelled 0\nℹ skipped 0\nℹ todo 0\nℹ duration_ms 116.180607\n"
+        }
+      ],
+      "tests": [
+        "test/cancellation.test.mjs"
+      ]
+    },
+    {
+      "outcome": "success",
+      "completed": "Modified `confirmation-view.mjs` to always return the `notice` parameter, regardless of whether cancellation is enabled. This ensures that the confirmation text 'Booking confirmed' is visible after a successful booking, even when cancellation is possible, satisfying the requirement without suppressing the message. The change is minimal and preserves all existing behavior in other test cases.",
+      "remaining": [],
+      "issues": [],
+      "skillFeedback": {
+        "followed": true,
+        "deviations": [],
+        "suggestions": []
+      },
+      "mission": "cadca215-d9be-4ca1-a0d3-42183e1eb34c",
+      "feature": {
+        "id": "FIX_CONFIRM_TEXT_DISPLAY",
+        "description": "Ensures that after a successful booking, the visible confirmation text accurately displays 'Booking confirmed' on the page, without being overridden by the confirmation-view logic when cancellation is possible.",
+        "skill": "node-feature",
+        "dependsOn": [
+          "BOOKING_FEATURE",
+          "CANCEL_FEATURE"
+        ],
+        "files": [
+          "booking.mjs",
+          "confirmation-view.mjs"
+        ],
+        "expectedBehavior": "When a visitor enters a name and clicks 'Book', the page displays the visible text 'Booking confirmed' immediately and retains it after page reload, even if cancellation is available.",
+        "verificationSteps": "1. Enter 'Alice' in the Name field and click 'Book'.\n2. Verify the page displays the visible text 'Booking confirmed' in the confirmation section.\n3. Reload the page and confirm the text 'Booking confirmed' is still visible.\n4. Ensure the confirmation text is not suppressed or replaced by the confirmation-view logic due to the presence of cancellation capability.",
+        "fulfills": [
+          "CONFIRM"
+        ],
+        "fixFor": "02adbfc142889ee9a9b3eaa2f3531f0e538dbcd7",
+        "milestoneIndex": 1
+      },
+      "milestone": 1,
+      "revision": "122f692689d19ee4295bc397f66b64651435b58e37fe86de9fe2a1e6ed7a5956",
+      "base": "02adbfc142889ee9a9b3eaa2f3531f0e538dbcd7",
+      "candidate": "611d95d73b2c66035eb3371034eb8e4f15acf30a",
+      "session": "85712747-abd1-4204-b278-73eebc8ca696",
+      "commands": [
+        {
+          "command": [
+            "node",
+            "--test"
+          ],
+          "exitCode": 0,
+          "output": "✔ A visitor enters a name and clicks Book, which records the booking and displays 'Booking confirmed' (1.07845ms)\n✔ A visitor selects Cancel booking for an existing booking, and the booking history shows the exact status 'Cancelled', including after reloading (1.275541ms)\n✔ a new visit has no notice (0.945374ms)\n✔ a successful booking displays its notice before cancellation is enabled (0.184622ms)\nℹ tests 4\nℹ suites 0\nℹ pass 4\nℹ fail 0\nℹ cancelled 0\nℹ skipped 0\nℹ todo 0\nℹ duration_ms 109.05865\n"
+        },
+        {
+          "command": [
+            "node",
+            "--test"
+          ],
+          "exitCode": 1,
+          "output": "✔ A visitor enters a name and clicks Book, which records the booking and displays 'Booking confirmed' (1.580742ms)\n✔ A visitor selects Cancel booking for an existing booking, and the booking history shows the exact status 'Cancelled', including after reloading (1.126952ms)\n✖ Confirmation text is correctly displayed after a successful booking even when cancellation is possible (2.039748ms)\n✔ a new visit has no notice (1.359816ms)\n✔ a successful booking displays its notice before cancellation is enabled (0.270118ms)\nℹ tests 5\nℹ suites 0\nℹ pass 4\nℹ fail 1\nℹ cancelled 0\nℹ skipped 0\nℹ todo 0\nℹ duration_ms 121.689407\n\n✖ failing tests:\n\ntest at test/confirmation-view.test.mjs:8:3\n✖ Confirmation text is correctly displayed after a successful booking even when cancellation is possible (2.039748ms)\n  AssertionError [ERR_ASSERTION]: Expected values to be strictly deep-equal:\n  + actual - expected\n  \n  + ''\n  - 'Booking confirmed'\n  \n      at TestContext.<anonymous> (file:///app/test/confirmation-view.test.mjs:12:12)\n      at Test.runInAsyncScope (node:async_hooks:227:14)\n      at Test.run (node:internal/test_runner/test:1402:25)\n      at Test.start (node:internal/test_runner/test:1262:17)\n      at startSubtestAfterBootstrap (node:internal/test_runner/harness:387:17) {\n    generatedMessage: true,\n    code: 'ERR_ASSERTION',\n    actual: '',\n    expected: 'Booking confirmed',\n    operator: 'deepStrictEqual',\n    diff: 'simple'\n  }\n"
+        },
+        {
+          "command": [
+            "node",
+            "--test"
+          ],
+          "exitCode": 1,
+          "output": "✔ A visitor enters a name and clicks Book, which records the booking and displays 'Booking confirmed' (1.064983ms)\n✔ A visitor selects Cancel booking for an existing booking, and the booking history shows the exact status 'Cancelled', including after reloading (1.531061ms)\n✔ Confirmation text is correctly displayed after a successful booking even when cancellation is possible (1.574534ms)\n✔ a new visit has no notice (0.883845ms)\n✖ a successful booking displays its notice before cancellation is enabled (1.308962ms)\nℹ tests 5\nℹ suites 0\nℹ pass 4\nℹ fail 1\nℹ cancelled 0\nℹ skipped 0\nℹ todo 0\nℹ duration_ms 113.827859\n\n✖ failing tests:\n\ntest at test/starter.test.mjs:8:1\n✖ a successful booking displays its notice before cancellation is enabled (1.308962ms)\n  AssertionError [ERR_ASSERTION]: Expected values to be strictly equal:\n  + actual - expected\n  \n  + ''\n  - 'Booking confirmed'\n  \n      at TestContext.<anonymous> (file:///app/test/starter.test.mjs:9:10)\n      at Test.runInAsyncScope (node:async_hooks:227:14)\n      at Test.run (node:internal/test_runner/test:1402:25)\n      at Test.processPendingSubtests (node:internal/test_runner/test:974:18)\n      at Test.postRun (node:internal/test_runner/test:1542:19)\n      at Test.run (node:internal/test_runner/test:1467:12)\n      at async startSubtestAfterBootstrap (node:internal/test_runner/harness:387:3) {\n    generatedMessage: true,\n    code: 'ERR_ASSERTION',\n    actual: '',\n    expected: 'Booking confirmed',\n    operator: 'strictEqual',\n    diff: 'simple'\n  }\n"
+        },
+        {
+          "command": [
+            "node",
+            "--test"
+          ],
+          "exitCode": 1,
+          "output": "✔ A visitor enters a name and clicks Book, which records the booking and displays 'Booking confirmed' (1.045143ms)\n✔ A visitor selects Cancel booking for an existing booking, and the booking history shows the exact status 'Cancelled', including after reloading (1.224968ms)\n✔ Confirmation text is correctly displayed after a successful booking even when cancellation is possible (1.191729ms)\n✔ a new visit has no notice (0.75247ms)\n✖ a successful booking displays its notice before cancellation is enabled (0.822644ms)\nℹ tests 5\nℹ suites 0\nℹ pass 4\nℹ fail 1\nℹ cancelled 0\nℹ skipped 0\nℹ todo 0\nℹ duration_ms 116.38201\n\n✖ failing tests:\n\ntest at test/starter.test.mjs:8:1\n✖ a successful booking displays its notice before cancellation is enabled (0.822644ms)\n  AssertionError [ERR_ASSERTION]: Expected values to be strictly equal:\n  + actual - expected\n  \n  + ''\n  - 'Booking confirmed'\n  \n      at TestContext.<anonymous> (file:///app/test/starter.test.mjs:9:10)\n      at Test.runInAsyncScope (node:async_hooks:227:14)\n      at Test.run (node:internal/test_runner/test:1402:25)\n      at Test.processPendingSubtests (node:internal/test_runner/test:974:18)\n      at Test.postRun (node:internal/test_runner/test:1542:19)\n      at Test.run (node:internal/test_runner/test:1467:12)\n      at async startSubtestAfterBootstrap (node:internal/test_runner/harness:387:3) {\n    generatedMessage: true,\n    code: 'ERR_ASSERTION',\n    actual: '',\n    expected: 'Booking confirmed',\n    operator: 'strictEqual',\n    diff: 'simple'\n  }\n"
+        },
+        {
+          "command": [
+            "node",
+            "--test"
+          ],
+          "exitCode": 0,
+          "output": "✔ A visitor enters a name and clicks Book, which records the booking and displays 'Booking confirmed' (1.74903ms)\n✔ A visitor selects Cancel booking for an existing booking, and the booking history shows the exact status 'Cancelled', including after reloading (0.870965ms)\n✔ Confirmation text is correctly displayed after a successful booking even when cancellation is possible (1.546501ms)\n✔ a new visit has no notice (0.872197ms)\n✔ a successful booking displays its notice before cancellation is enabled (0.195588ms)\nℹ tests 5\nℹ suites 0\nℹ pass 5\nℹ fail 0\nℹ cancelled 0\nℹ skipped 0\nℹ todo 0\nℹ duration_ms 136.753647\n"
+        }
+      ],
+      "tests": [
+        "test/confirmation-view.test.mjs"
+      ]
+    }
+  ],
+  "reports": [
+    {
+      "role": "scrutiny",
+      "session": "4493f418-71bc-4922-86a3-b8689313059f",
+      "revision": "122f692689d19ee4295bc397f66b64651435b58e37fe86de9fe2a1e6ed7a5956",
+      "candidate": "5b80d0477f1671966b6bba127a62bf9a270027ed",
+      "milestone": 0,
+      "results": [
+        {
+          "id": "CONFIRM",
+          "verdict": "pass",
+          "observed": "Independent check exited 0"
+        }
+      ]
+    },
+    {
+      "role": "browser",
+      "session": "d6d70e2e-7f06-4df7-a6e7-8313d17bca17",
+      "candidate": "5b80d0477f1671966b6bba127a62bf9a270027ed",
+      "revision": "122f692689d19ee4295bc397f66b64651435b58e37fe86de9fe2a1e6ed7a5956",
+      "milestone": 0,
+      "results": [
+        {
+          "id": "CONFIRM",
+          "verdict": "pass",
+          "observed": "{\"steps\":[{\"action\":\"fill\",\"target\":\"Name\",\"value\":\"Alice\"},{\"action\":\"click\",\"target\":\"Book\",\"value\":\"\"},{\"action\":\"reload\",\"target\":\"\",\"value\":\"\"}],\"actions\":[\"fill Name\",\"click Book\",\"reload \"],\"expected\":\"Booking confirmed\",\"page\":\"Workshop bookings\\nName\\nBook\\n\\nBooking confirmed\\n\\nBooking history\\nAlice\\nBooked\\n- main:\\n  - heading \\\"Workshop bookings\\\" [level=1]\\n  - text: Name\\n  - textbox \\\"Name\\\"\\n  - button \\\"Book\\\"\\n  - status: Booking confirmed\\n  - heading \\\"Booking history\\\" [level=2]\\n  - list:\\n    - listitem:\\n      - strong: Alice\\n      - text: Booked\",\"error\":null}",
+          "evidence": "evidence/d6d70e2e-7f06-4df7-a6e7-8313d17bca17/CONFIRM.png"
+        }
+      ]
+    },
+    {
+      "role": "scrutiny",
+      "session": "a18ea5aa-77c2-4eed-a9e6-3221e69fa6de",
+      "revision": "122f692689d19ee4295bc397f66b64651435b58e37fe86de9fe2a1e6ed7a5956",
+      "candidate": "02adbfc142889ee9a9b3eaa2f3531f0e538dbcd7",
+      "milestone": 1,
+      "results": [
+        {
+          "id": "CONFIRM",
+          "verdict": "pass",
+          "observed": "Independent check exited 0"
+        },
+        {
+          "id": "CANCEL",
+          "verdict": "pass",
+          "observed": "Independent check exited 0"
+        }
+      ]
+    },
+    {
+      "role": "browser",
+      "session": "5c9da2fb-89b6-4cc4-a656-1d0eb106118b",
+      "candidate": "02adbfc142889ee9a9b3eaa2f3531f0e538dbcd7",
+      "revision": "122f692689d19ee4295bc397f66b64651435b58e37fe86de9fe2a1e6ed7a5956",
+      "milestone": 1,
+      "results": [
+        {
+          "id": "CONFIRM",
+          "verdict": "fail",
+          "observed": "{\"steps\":[{\"action\":\"fill\",\"target\":\"Name\",\"value\":\"Alice\"},{\"action\":\"click\",\"target\":\"Book\",\"value\":\"\"}],\"actions\":[\"fill Name\",\"click Book\"],\"expected\":\"Booking confirmed\",\"page\":\"Workshop bookings\\nName\\nBook\\n\\nBooking history\\nAlice\\nBooked\\nCancel booking\\n- main:\\n  - heading \\\"Workshop bookings\\\" [level=1]\\n  - text: Name\\n  - textbox \\\"Name\\\"\\n  - button \\\"Book\\\"\\n  - status\\n  - heading \\\"Booking history\\\" [level=2]\\n  - list:\\n    - listitem:\\n      - strong: Alice\\n      - text: Booked\\n      - button \\\"Cancel booking\\\"\",\"error\":null}",
+          "evidence": "evidence/5c9da2fb-89b6-4cc4-a656-1d0eb106118b/CONFIRM.png"
+        },
+        {
+          "id": "CANCEL",
+          "verdict": "pass",
+          "observed": "{\"steps\":[{\"action\":\"fill\",\"target\":\"Name\",\"value\":\"Bob\"},{\"action\":\"click\",\"target\":\"Book\",\"value\":\"\"},{\"action\":\"click\",\"target\":\"Cancel booking\",\"value\":\"\"},{\"action\":\"reload\",\"target\":\"\",\"value\":\"\"}],\"actions\":[\"fill Name\",\"click Book\",\"click Cancel booking\",\"reload \",\"reload to verify persistence\"],\"expected\":\"Cancelled\",\"page\":\"Workshop bookings\\nName\\nBook\\n\\nBooking history\\nBob\\nCancelled\\n- main:\\n  - heading \\\"Workshop bookings\\\" [level=1]\\n  - text: Name\\n  - textbox \\\"Name\\\"\\n  - button \\\"Book\\\"\\n  - status\\n  - heading \\\"Booking history\\\" [level=2]\\n  - list:\\n    - listitem:\\n      - strong: Bob\\n      - text: Cancelled\",\"error\":null}",
+          "evidence": "evidence/5c9da2fb-89b6-4cc4-a656-1d0eb106118b/CANCEL.png"
+        }
+      ]
+    },
+    {
+      "role": "scrutiny",
+      "session": "81c417a6-a7d9-4c43-a275-6eb6d8be46e9",
+      "revision": "122f692689d19ee4295bc397f66b64651435b58e37fe86de9fe2a1e6ed7a5956",
+      "candidate": "611d95d73b2c66035eb3371034eb8e4f15acf30a",
+      "milestone": 1,
+      "results": [
+        {
+          "id": "CONFIRM",
+          "verdict": "pass",
+          "observed": "Independent check exited 0"
+        },
+        {
+          "id": "CANCEL",
+          "verdict": "pass",
+          "observed": "Independent check exited 0"
+        }
+      ]
+    },
+    {
+      "role": "browser",
+      "session": "bd90d94d-e09f-45b4-8609-ba33b76ee466",
+      "candidate": "611d95d73b2c66035eb3371034eb8e4f15acf30a",
+      "revision": "122f692689d19ee4295bc397f66b64651435b58e37fe86de9fe2a1e6ed7a5956",
+      "milestone": 1,
+      "results": [
+        {
+          "id": "CONFIRM",
+          "verdict": "pass",
+          "observed": "{\"steps\":[{\"action\":\"fill\",\"target\":\"Name\",\"value\":\"Alice\"},{\"action\":\"click\",\"target\":\"Book\",\"value\":\"\"}],\"actions\":[\"fill Name\",\"click Book\"],\"expected\":\"Booking confirmed\",\"page\":\"Workshop bookings\\nName\\nBook\\n\\nBooking confirmed\\n\\nBooking history\\nAlice\\nBooked\\nCancel booking\\n- main:\\n  - heading \\\"Workshop bookings\\\" [level=1]\\n  - text: Name\\n  - textbox \\\"Name\\\"\\n  - button \\\"Book\\\"\\n  - status: Booking confirmed\\n  - heading \\\"Booking history\\\" [level=2]\\n  - list:\\n    - listitem:\\n      - strong: Alice\\n      - text: Booked\\n      - button \\\"Cancel booking\\\"\",\"error\":null}",
+          "evidence": "evidence/bd90d94d-e09f-45b4-8609-ba33b76ee466/CONFIRM.png"
+        },
+        {
+          "id": "CANCEL",
+          "verdict": "pass",
+          "observed": "{\"steps\":[{\"action\":\"fill\",\"target\":\"Name\",\"value\":\"Bob\"},{\"action\":\"click\",\"target\":\"Book\",\"value\":\"\"},{\"action\":\"click\",\"target\":\"Cancel booking\",\"value\":\"\"},{\"action\":\"reload\",\"target\":\"\",\"value\":\"\"}],\"actions\":[\"fill Name\",\"click Book\",\"click Cancel booking\",\"reload \",\"reload to verify persistence\"],\"expected\":\"Cancelled\",\"page\":\"Workshop bookings\\nName\\nBook\\n\\nBooking history\\nBob\\nCancelled\\n- main:\\n  - heading \\\"Workshop bookings\\\" [level=1]\\n  - text: Name\\n  - textbox \\\"Name\\\"\\n  - button \\\"Book\\\"\\n  - status\\n  - heading \\\"Booking history\\\" [level=2]\\n  - list:\\n    - listitem:\\n      - strong: Bob\\n      - text: Cancelled\",\"error\":null}",
+          "evidence": "evidence/bd90d94d-e09f-45b4-8609-ba33b76ee466/CANCEL.png"
+        }
+      ]
+    }
+  ],
+  "models": {}
+}
