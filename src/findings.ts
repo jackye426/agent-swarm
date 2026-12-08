@@ -341,6 +341,61 @@ export function resolveFinding(
   else throw new Error("Unsupported decision for " + f.kind);
   m.blocked = waitingReason(m);
 }
+export function clientFinding(
+  m: Mission,
+  id: string,
+  action: "retry" | "dismiss" | "follow_up" | "ask",
+  reason: string,
+) {
+  const f = (m.findings ?? []).find(
+    (item) => item.id === id && item.revision === m.revision,
+  );
+  if (
+    m.stage !== "triage" ||
+    !f ||
+    f.kind === "required" ||
+    (f.decisions.length && f.decisions.at(-1)?.action !== "ask")
+  )
+    throw new Error("Choose an open unfinished or advisory finding in triage");
+  if (
+    action === "ask" ||
+    (action === "retry" && f.kind === "unfinished") ||
+    (action === "dismiss" && f.kind === "advisory")
+  )
+    decision(f, m, action, reason, "client", f.feature);
+  else if (action === "follow_up" && f.kind === "advisory")
+    followUp(m, f, reason, "client");
+  else throw new Error("Unsupported decision for " + f.kind);
+  finishTriage(m);
+  return f;
+}
+function finishTriage(m: Mission) {
+  m.blocked = waitingReason(m);
+  if (
+    m.blocked ||
+    (m.findings ?? []).some(
+      (f) =>
+        f.revision === m.revision &&
+        f.kind !== "required" &&
+        !f.decisions.length,
+    )
+  )
+    return;
+  const to = m.triageReturn;
+  delete m.triageReturn;
+  if (
+    to === "worker" ||
+    m.corrections.some(
+      (f) =>
+        f.milestoneIndex === m.milestone &&
+        !m.handoffs.some(
+          (h) => h.revision === m.revision && h.feature.id === f.id,
+        ),
+    )
+  )
+    m.stage = "worker";
+  else validateGate(m);
+}
 export async function triage(store: Store, m: Mission) {
   const ledger = (m.findings ?? []).filter((f) => f.revision === m.revision);
   const pending = ledger.filter(
@@ -433,23 +488,7 @@ export async function triage(store: Store, m: Mission) {
       else decision(f, m, action, reason, planner.id);
     }
   }
-  m.blocked = waitingReason(m);
-  if (!m.blocked) {
-    const to = m.triageReturn;
-    delete m.triageReturn;
-    if (
-      to === "worker" ||
-      m.corrections.some(
-        (f) =>
-          f.milestoneIndex === m.milestone &&
-          !m.handoffs.some(
-            (h) => h.revision === m.revision && h.feature.id === f.id,
-          ),
-      )
-    )
-      m.stage = "worker";
-    else validateGate(m);
-  }
+  finishTriage(m);
   store.persist(
     m,
     "findings_decided",

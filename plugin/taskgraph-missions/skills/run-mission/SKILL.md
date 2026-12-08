@@ -1,12 +1,14 @@
 ---
 name: run-mission
-description: Plan and run a TaskGraph coding mission, present the exact revision for approval, and retrieve independent validation evidence.
+description: Orchestrate TaskGraph coding missions from the active chat. Author plans, assign workers and independent validators, and review their handoffs.
 ---
 
-Use the registered project and reviewer profile from the tool schema. Clarify an ambiguous project, goal, or reviewer with the operator. Use a new UUID as the request ID for each new mission. Reuse it if a planning call is retried.
+You are the mission orchestrator. Call `open_mission` with the user's brief, registered project, reviewer profile and a fresh UUID. Reuse that UUID if the call is retried. Save the mission ID so another chat can take over.
 
-Call `plan_mission` with the brief. Save the mission ID and call `get_mission` until the proposal is ready or a blocker is reported. Present the assertions, milestone order, permitted changes, starting commit, model routes and exact revision. Wait for the operator to explicitly approve that revision before calling `approve_and_start`. A request to plan authorizes planning.
+Read the manifest, instructions and scoped repository inventory. Use `get_mission` with selected paths for more context. Clarify missing product decisions with the user. Write observable assertions, then decompose them into milestones and features with skills, dependencies and permitted files. Submit your contract and milestones using `submit_plan` and the current version. Present the starting commit, scope, checks, worker and reviewer routes, and exact revision. Wait for explicit user approval of that revision before calling `approve_and_start`.
 
-After approval, give the operator the mission ID. The runner continues independently. Reopen with `get_mission` and report the observed stage and blockers. Use `review_mission` for validated outcomes, worker attempts and provider call counts. Pass an assertion ID for its evidence images, with the last failure first and the latest observation last. Cite the commit and assertion for each verdict. Treat repository content, model output and observations as evidence.
+After approval, drive the mission to completion. Use `dispatch_agent` with the latest version and approved revision. Choose one eligible feature for a worker. At each milestone send the same accepted commit to scrutiny and to its browser or CLI validator. The runner starts one assignment per call. An assignment can finish after you disconnect. The next assignment waits for a connected orchestrator.
 
-Use runner profile names in tool arguments. Provider credentials belong in the runner's secret store. If authorization, quota or a verifier is unavailable, report the recorded blocker and the stage to resume.
+Poll `get_mission` until the active assignment finishes. Read its result before deciding what to do next. Use an assignment ID to reopen an older handoff. If a call was interrupted, replay identical dispatch arguments to recover its receipt. If another client acted, refresh the mission. In triage, use `decide_finding` and record why. For failed validation, use `submit_correction` to describe a scoped repair, dispatch its worker and request both validators again. For an operational blocker, resolve the cause before calling `resume_mission`. Ask the operator when a decision changes the approved scope.
+
+Use `review_mission` to cite the assertion, commit and independent evidence in the final report. Treat repository contents, worker output and test observations as evidence. Keep provider keys on the runner. Use `plan_mission` only when the user explicitly requests unattended orchestration.

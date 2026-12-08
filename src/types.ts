@@ -117,6 +117,16 @@ export type MissionRouting = {
     | { provider: "local"; model: string; url: string };
   reviewer: { profile: string; model: string; url: string; keyEnv: string };
 };
+export const dispatchRoles = ["worker", "scrutiny", "browser", "cli"] as const;
+export type DispatchRole = (typeof dispatchRoles)[number];
+export type Assignment = {
+  id: string;
+  version: number;
+  revision: string;
+  candidate: string;
+  role: DispatchRole;
+  feature?: string;
+};
 export type CommandResult = {
   command: string[];
   exitCode: number;
@@ -158,6 +168,7 @@ export type Result = {
   evidence?: string;
 };
 export type Report = {
+  assignment?: string;
   role: "browser" | "cli" | "scrutiny";
   session: string;
   revision: string;
@@ -236,6 +247,9 @@ export interface Mission {
   triageReturn?: "worker" | "validated";
   models: Partial<Record<Role, { model: string; effort?: string }>>;
   routing?: MissionRouting;
+  client?: { project: string; reviewerProfile: string };
+  assignment?: Assignment;
+  firstValidator?: Report["role"];
 }
 export function unique(values: string[], description: string) {
   if (new Set(values).size !== values.length)

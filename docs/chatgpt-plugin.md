@@ -1,6 +1,16 @@
 # TaskGraph Missions in ChatGPT
 
-The plugin uses a single operator's Linux runner. ChatGPT collects the brief and displays the contract. The operator approves its exact revision. The runner continues if the chat disconnects and stores the Git history, findings and evidence locally. Reopen a mission with its ID.
+Claude Code or ChatGPT acts as the orchestrator for a single operator's Linux runner. The chat writes the contract and milestones, asks the operator to approve their exact revision, and assigns workers and validators. Each assigned agent can finish after the chat disconnects. Reopen the mission by ID in either connected client to read the handoff and choose the next assignment.
+
+## Orchestrate from the chat
+
+1. Use `open_mission` with the brief, registered project, reviewer profile and a unique request ID. The chat can inspect the repository before worker credentials are configured. Read the manifest and repository instructions. Use `get_mission` with up to four inventory paths to inspect the accepted commit.
+2. Write the assertions, milestones and scoped features. Call `submit_plan` with the current mission version. The runner pins the worker and reviewer model settings, preflights the application and checks feature scope and dependencies. Present the returned revision and call `approve_and_start` after the operator approves it.
+3. Call `dispatch_agent` with the approved revision and current version. Pick one eligible feature for a worker, or choose an available verifier. `scrutiny` uses the pinned reviewer profile. The project determines whether the other check runs in Chromium or the CLI.
+4. Read `get_mission` until the assignment returns a handoff, validation report or blocker. Use `assignment_id` to retrieve a specific result later. An identical dispatch retry returns the original assignment. A conflicting decision from a stale client requires a fresh read.
+5. Decide unfinished work or advisories with `decide_finding`. After a failed milestone, author a repair with `submit_correction`, dispatch it, and send the repaired commit through both validators. Operational failures can be resumed with a recorded reason through `resume_mission`. Review the final evidence with `review_mission`.
+
+The chat makes the orchestration decisions through MCP. TaskGraph runs the child roles in independent sessions on its configured model routes. For an explicitly unattended mission, `plan_mission` delegates planning and subsequent dispatches to the runner.
 
 ## Configure the runner
 
@@ -48,7 +58,7 @@ For ChatGPT web, run the private endpoint on a persistent Linux host. Use one of
 - **Secure MCP Tunnel.** Configure a dedicated tunnel for the intended workspace and operator. Point its stdio upstream at `taskgraph-mcp --stdio`. The tunnel client needs its own Platform runtime credential. Provide the worker's configuration and reviewer environment to the upstream process. [Secure MCP Tunnel](https://developers.openai.com/api/docs/guides/secure-mcp-tunnels)
 - **Authenticated HTTPS.** Inject a separate random bearer token of at least 32 bytes as `TASKGRAPH_MCP_TOKEN`. Run `taskgraph-mcp --http`. Forward HTTPS traffic for `/mcp` to `127.0.0.1:4318/mcp`, preserving Authorization. Set `TASKGRAPH_MCP_PORT` to select another local port. Choose bearer API-key authentication when connecting. Each person with this connection can operate the missions under its configured runner identity. Give another operator a separate runner, state directory and credentials.
 
-In ChatGPT Plugins choose **+ → Add custom MCP server**, select the tunnel or HTTPS endpoint, and choose **Create as a plugin**. Verify the four tools below. Attach the bundled `run-mission` skill to that private connection. When importing an account package bound to an existing connection, package its verified **app** ID with `npm run plugin:package -- /path/to/new-release.zip --app VERIFIED_APP_ID`. The default package uses local stdio for a desktop client that can run the installed executable. [Connect and test in ChatGPT](https://developers.openai.com/plugins/deploy/connect-chatgpt)
+In ChatGPT Plugins choose **+ → Add custom MCP server**, select the tunnel or HTTPS endpoint, and choose **Create as a plugin**. Verify that `open_mission`, `submit_plan` and `dispatch_agent` appear. Attach the bundled `run-mission` skill to that private connection. When importing an account package bound to an existing connection, package its verified **app** ID with `npm run plugin:package -- /path/to/new-release.zip --app VERIFIED_APP_ID`. The default package uses local stdio for a desktop client that can run the installed executable. [Connect and test in ChatGPT](https://developers.openai.com/plugins/deploy/connect-chatgpt)
 
 ## Use the same runner from Claude
 
@@ -65,7 +75,7 @@ For Claude Desktop on a machine with the runner installed, add a `taskgraph` ent
 
 ## Run and review booking
 
-Ask TaskGraph to plan the booking brief with the `independent` reviewer. `plan_mission` returns an ID immediately. The skill uses a stable request ID for retries. `get_mission` returns the proposed contract and revision after planning. Review the file scope, models and milestones, then explicitly approve. `approve_and_start` launches that revision once. The runner recovers unfinished work from disk when the service restarts.
+Ask the active chat to orchestrate the booking brief with the `independent` reviewer and show you the plan. The chat submits its own plan, obtains your approval, and assigns each role. The runner recovers an interrupted assignment from disk when the service restarts. `get_mission` shows its result and the next eligible roles.
 
 `review_mission` returns the worker attempts, findings, commit IDs, assertion verdicts and model call counts. Ask for the `CONFIRM` assertion to see the last failed screenshot and the latest observation. If a dispatch is blocked, `get_mission` gives the reason. The existing Mission Control CLI supports clarification, resolution and resume for the registered ID. Use the same runner environment for these commands. [Operator controls](../README.md#run-a-mission)
 

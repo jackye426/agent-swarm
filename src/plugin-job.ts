@@ -8,6 +8,7 @@ import type { Mission } from "./types.ts";
 
 function runnable(m: Mission) {
   return (
+    (!m.client || !!m.assignment) &&
     !m.paused &&
     !m.blocked &&
     m.stage !== "approval" &&
@@ -54,7 +55,7 @@ if (import.meta.main) {
         let state = store.read();
         while (runnable(state)) {
           try {
-            state = await step(store, state.version);
+            state = await step(store, state.version, state.assignment?.id);
           } catch (e) {
             if (!(e instanceof Error) || !e.message.includes("already active"))
               throw e;

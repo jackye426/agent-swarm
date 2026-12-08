@@ -8,6 +8,14 @@ import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js"
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
 import { z } from "zod";
 import { PluginRunner } from "./plugin-runner.ts";
+import {
+  clientPlanSchema,
+  decideFinding,
+  decisionSchema,
+  repairSchema,
+  submitCorrection,
+} from "./client-orchestration.ts";
+import { dispatchRoles } from "./types.ts";
 
 function response(data: Record<string, unknown>) {
   return {
@@ -16,10 +24,13 @@ function response(data: Record<string, unknown>) {
   };
 }
 export function missionServer(runner: PluginRunner) {
-  const server = new McpServer({
-    name: "taskgraph-missions",
-    version: "0.1.0",
-  });
+  const server = new McpServer(
+    { name: "taskgraph-missions", version: "0.2.0" },
+    {
+      instructions:
+        "Orchestrate new missions in this chat. Start with open_mission, author and submit the plan, and obtain the operator's approval of its exact revision. Dispatch one eligible agent and inspect its handoff before the next assignment. Use plan_mission only for an explicitly unattended mission.",
+    },
+  );
   const write = {
     readOnlyHint: false,
     destructiveHint: false,
@@ -31,19 +42,52 @@ export function missionServer(runner: PluginRunner) {
     destructiveHint: false,
     openWorldHint: false,
   };
-  const id = z.uuid().describe("Mission ID returned by plan_mission");
+  const id = z
+    .uuid()
+    .describe("Mission ID returned when opening or planning the mission");
+  const revision = z.string().regex(/^[a-f0-9]{64}$/);
+  const version = z
+    .number()
+    .int()
+    .nonnegative()
+    .describe("Current mission version from get_mission");
+  const create = {
+    request_id: z.uuid(),
+    project: z.enum(Object.keys(runner.config.projects)),
+    brief: z.string().trim().min(1).max(24_000),
+    reviewer_profile: z.enum(Object.keys(runner.config.reviewers)),
+  };
+  server.registerTool(
+    "open_mission",
+    {
+      description:
+        "Start a chat-led mission. Returns the pinned repository, manifest and planning context. You author the contract and choose every agent. Reuse request_id on retry.",
+      annotations: write,
+      inputSchema: create,
+    },
+    ({ request_id, project, brief, reviewer_profile }) =>
+      response(
+        runner.plan(request_id, project, brief, reviewer_profile, "client"),
+      ),
+  );
+  server.registerTool(
+    "submit_plan",
+    {
+      description:
+        "Submit the contract and milestones you authored for an open mission. The runner checks the plan against the project scope and returns the exact revision to present for human approval.",
+      annotations: write,
+      inputSchema: { mission_id: id, version, ...clientPlanSchema.shape },
+    },
+    async ({ mission_id, version, ...proposal }) =>
+      response(await runner.submit(mission_id, version, proposal)),
+  );
   server.registerTool(
     "plan_mission",
     {
       description:
-        "Queue a plan in a private Git clone. Reuse the same request_id when retrying. Poll get_mission for the exact proposal before asking the operator to approve.",
+        "Explicitly unattended mode only. Delegate planning and all subsequent agent assignments to the runner. For chat orchestration use open_mission.",
       annotations: write,
-      inputSchema: {
-        request_id: z.uuid(),
-        project: z.enum(Object.keys(runner.config.projects)),
-        brief: z.string().trim().min(1).max(24_000),
-        reviewer_profile: z.enum(Object.keys(runner.config.reviewers)),
-      },
+      inputSchema: create,
     },
     ({ request_id, project, brief, reviewer_profile }) =>
       response(runner.plan(request_id, project, brief, reviewer_profile)),
@@ -52,25 +96,103 @@ export function missionServer(runner: PluginRunner) {
     "approve_and_start",
     {
       description:
-        "Launch this exact reviewed revision after explicit operator approval. Starts background model work, including calls to the selected external reviewer. Repeating an approved revision returns the same run.",
+        "Record explicit human approval for this exact revision. A chat-led mission then waits for your dispatch_agent call. An unattended mission starts its background run.",
       annotations: write,
       inputSchema: {
         mission_id: id,
-        revision: z.string().regex(/^[a-f0-9]{64}$/),
+        revision,
       },
     },
     async ({ mission_id, revision }) =>
       response(await runner.approve(mission_id, revision)),
   );
+  const approved = { mission_id: id, version, revision };
+  server.registerTool(
+    "dispatch_agent",
+    {
+      description:
+        "Assign one fresh agent on the approved commit. Choose an available role and, for a worker, an eligible feature_id. Either validator may go first. The assignment continues if you disconnect. Retry with identical arguments to recover the same receipt.",
+      annotations: write,
+      inputSchema: {
+        ...approved,
+        role: z.enum(dispatchRoles),
+        feature_id: z.string().min(1).optional(),
+      },
+    },
+    async ({ mission_id, version, revision, role, feature_id }) =>
+      response(
+        await runner.dispatch(mission_id, version, revision, role, feature_id),
+      ),
+  );
+  server.registerTool(
+    "submit_correction",
+    {
+      description:
+        "Author a scoped repair after failed milestone validation. The runner binds it to the failed assertions and current commit. Dispatch its worker separately.",
+      annotations: write,
+      inputSchema: { ...approved, feature: repairSchema },
+    },
+    async ({ mission_id, version, revision, feature }) =>
+      response(
+        await runner.editClient(mission_id, version, revision, (store, m) =>
+          submitCorrection(store, m, feature),
+        ),
+      ),
+  );
+  server.registerTool(
+    "decide_finding",
+    {
+      description:
+        "Decide an open triage finding with a reason. Retry unfinished work, follow up or dismiss an advisory, or ask the operator. Required failures need a repair and independent verification.",
+      annotations: write,
+      inputSchema: { ...approved, ...decisionSchema.shape },
+    },
+    async ({ mission_id, version, revision, ...input }) =>
+      response(
+        await runner.editClient(mission_id, version, revision, (store, m) =>
+          decideFinding(store, m, input),
+        ),
+      ),
+  );
+  server.registerTool(
+    "resume_mission",
+    {
+      description:
+        "Clear an operational blocker after its cause is addressed and record the reason. Read the available roles and assign a fresh agent separately.",
+      annotations: write,
+      inputSchema: { ...approved, reason: z.string().trim().min(1).max(4000) },
+    },
+    async ({ mission_id, version, revision, reason }) =>
+      response(
+        await runner.editClient(mission_id, version, revision, (store, m) => {
+          if (!m.blocked || !dispatchRoles.some((role) => role === m.stage))
+            throw new Error(
+              "Only a blocked worker or validation stage can be resumed here",
+            );
+          m.blocked = null;
+          store.persist(m, "resume", {
+            revision,
+            candidate: m.head,
+            stage: m.stage,
+            args: [reason],
+          });
+        }),
+      ),
+  );
   server.registerTool(
     "get_mission",
     {
       description:
-        "Read mission progress, approval state, pending proposal, and any operator blocker by mission ID.",
+        "Read progress, eligible agents, open findings and the latest assignment result. Supply assignment_id for an older handoff or validator report. To inspect planning or repair context request up to four paths from the inventory.",
       annotations: read,
-      inputSchema: { mission_id: id },
+      inputSchema: {
+        mission_id: id,
+        assignment_id: z.uuid().optional(),
+        paths: z.array(z.string().min(1)).max(4).optional(),
+      },
     },
-    ({ mission_id }) => response(runner.status(mission_id)),
+    ({ mission_id, assignment_id, paths }) =>
+      response(runner.status(mission_id, assignment_id, paths)),
   );
   server.registerTool(
     "review_mission",
@@ -99,12 +221,13 @@ export function missionHttp(runner: PluginRunner, token: string) {
     );
   const digest = (text: string) => createHash("sha256").update(text).digest();
   const expected = digest("Bearer " + token);
+  const chatOrigins = new Set(["https://chatgpt.com", "https://claude.ai"]);
   return createServer(async (req, res) => {
     if (req.url !== "/mcp") {
       res.writeHead(404).end();
       return;
     }
-    if (req.headers.origin && req.headers.origin !== "https://chatgpt.com") {
+    if (req.headers.origin && !chatOrigins.has(req.headers.origin)) {
       res.writeHead(403).end();
       return;
     }

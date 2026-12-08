@@ -41,9 +41,11 @@ import {
   unique,
   validatePlan,
   validateResults,
+  type DispatchRole,
   type Feature,
   type Mission,
   type MissionRouting,
+  type Milestone,
   type Role,
 } from "./types.ts";
 
@@ -53,6 +55,7 @@ export function initialize(
   briefFile: string | { text: string },
   config: string,
   routing?: MissionRouting,
+  client?: Mission["client"],
 ) {
   const project = projectSchema.parse(JSON.parse(readFileSync(config, "utf8")));
   if (project.cliCases) {
@@ -90,7 +93,9 @@ export function initialize(
   )
     throw new Error("Initial file scope exceeds the project manifest");
   const brief = (
-    typeof briefFile === "string" ? readFileSync(briefFile, "utf8") : briefFile.text
+    typeof briefFile === "string"
+      ? readFileSync(briefFile, "utf8")
+      : briefFile.text
   ).trim();
   if (!brief || brief.length > 24_000)
     throw new Error("Expected a brief of 1–24000 characters");
@@ -134,6 +139,7 @@ export function initialize(
       reports: [],
       models: {},
       routing,
+      client,
     };
     store.persist(m, "created", { head, branch });
     return store;
@@ -153,9 +159,61 @@ export function proposalDigest(m: Mission) {
         project: m.project,
         proposalBase: m.proposalBase,
         routing: m.routing,
+        client: m.client,
       }),
     )
     .digest("hex");
+}
+function preflight(store: Store, m: Mission) {
+  const work = checkout(store.dir, m.head);
+  const preview = m.project.cliCases
+    ? isolated(work, [
+        ...m.project.start,
+        ...(m.project.cliPreflightArgs ?? ["--help"]),
+      ])
+    : browserProbe(work, m.project.start, [], "", false);
+  if ("exitCode" in preview && preview.exitCode)
+    throw new Error("CLI preflight failed: " + preview.output);
+  store.event("qa_preflight", {
+    candidate: m.head,
+    command: m.project.start,
+    observation: "page" in preview ? preview.page : preview.output,
+  });
+  return work;
+}
+export function savePlan(store: Store, m: Mission, milestones: Milestone[]) {
+  if (m.client && !m.routing)
+    throw new Error("Pin the worker and reviewer routes before approval");
+  validatePlan(m.contract, milestones, m.project);
+  if (m.client) preflight(store, m);
+  m.milestones = milestones;
+  m.stage = "approval";
+  m.revision = proposalDigest(m);
+  store.saveProposal(m);
+}
+export function repositoryInventory(repo: string, m: Mission) {
+  const allowed = [
+    ...m.project.productFiles,
+    ...m.project.contextFiles,
+    ...m.project.testFiles,
+    ...(m.client ? Object.values(m.project.skills) : []),
+    ...(m.project.discoveryRoots ?? []),
+  ];
+  return git(repo, "ls-tree", "-rzl", m.head, "--", ...allowed)
+    .split("\0")
+    .flatMap((entry) => {
+      const match = /^100(?:644|755) blob [0-9a-f]+\s+(\d+)\t([^\0]+)$/.exec(
+        entry,
+      );
+      if (
+        !match ||
+        Number(match[1]) > 32_000 ||
+        match[2].split("/").some((part) => part.startsWith("."))
+      )
+        return [];
+      return [match[2]];
+    })
+    .slice(0, 128);
 }
 async function draft(store: Store, m: Mission) {
   const planner = new Agent(
@@ -193,44 +251,11 @@ async function draft(store: Store, m: Mission) {
     );
     store.persist(m, "contract_drafted", m.contract);
   }
-  const work = checkout(store.dir, m.head);
-  const preview = m.project.cliCases
-    ? isolated(work, [
-        ...m.project.start,
-        ...(m.project.cliPreflightArgs ?? ["--help"]),
-      ])
-    : browserProbe(work, m.project.start, [], "", false);
-  if ("exitCode" in preview && preview.exitCode)
-    throw new Error("CLI preflight failed: " + preview.output);
-  store.event("qa_preflight", {
-    candidate: m.head,
-    command: m.project.start,
-    observation: "page" in preview ? preview.page : preview.output,
-  });
+  const work = preflight(store, m);
   const context = Object.fromEntries(
     m.project.contextFiles.map((p) => [p, readText(work, p)]),
   );
-  const allowed = [
-    ...m.project.productFiles,
-    ...m.project.contextFiles,
-    ...m.project.testFiles,
-    ...(m.project.discoveryRoots ?? []),
-  ];
-  const tree = git(work, "ls-tree", "-rzl", m.head, "--", ...allowed)
-    .split("\0")
-    .flatMap((entry) => {
-      const match = /^100(?:644|755) blob [0-9a-f]+\s+(\d+)\t([^\0]+)$/.exec(
-        entry,
-      );
-      if (
-        !match ||
-        Number(match[1]) > 32_000 ||
-        match[2].split("/").some((part) => part.startsWith("."))
-      )
-        return [];
-      return [match[2]];
-    })
-    .slice(0, 128);
+  const tree = repositoryInventory(work, m);
   let discovered: Record<string, string> = {};
   if (tree.length) {
     const scout = new Agent(
@@ -280,11 +305,7 @@ async function draft(store: Store, m: Mission) {
         effective: feature.files,
       });
   }
-  validatePlan(m.contract, plan.milestones, m.project);
-  m.milestones = plan.milestones;
-  m.stage = "approval";
-  m.revision = proposalDigest(m);
-  store.saveProposal(m);
+  savePlan(store, m, plan.milestones);
 }
 export function recoverPrepared(store: Store) {
   const next = store.prepared();
@@ -305,24 +326,41 @@ function currentFeatures(m: Mission): Feature[] {
     ...m.corrections.filter((f) => f.milestoneIndex === m.milestone),
   ];
 }
-function pending(m: Mission) {
+export function eligibleFeatures(m: Mission) {
   const done = new Set(
     m.handoffs
       .filter((h) => h.revision === m.revision)
       .map((h) => h.feature.id),
   );
-  return currentFeatures(m).filter((f) => !done.has(f.id));
-}
-async function runWorker(store: Store, m: Mission, attempt: string) {
-  const feature = pending(m)[0];
-  if (!feature) throw new Error("No eligible feature");
-  const completed = new Set(
-    m.handoffs
-      .filter((h) => h.revision === m.revision)
-      .map((h) => h.feature.id),
+  return currentFeatures(m).filter(
+    (f) => !done.has(f.id) && f.dependsOn.every((id) => done.has(id)),
   );
-  if (!feature.dependsOn.every((d) => completed.has(d)))
-    throw new Error("Feature preconditions are unsatisfied for " + feature.id);
+}
+export function availableRoles(m: Mission): DispatchRole[] {
+  if (
+    m.paused ||
+    m.blocked ||
+    m.assignment ||
+    !m.approved ||
+    m.approved !== m.revision
+  )
+    return [];
+  if (m.stage === "worker") return ["worker"];
+  if (m.stage === "scrutiny" || m.stage === "browser" || m.stage === "cli") {
+    const validators = ["scrutiny", validationRole(m)] as const;
+    return validators.filter((role) => role !== m.firstValidator);
+  }
+  return [];
+}
+async function runWorker(
+  store: Store,
+  m: Mission,
+  attempt: string,
+  featureId?: string,
+) {
+  const ready = eligibleFeatures(m);
+  const feature = featureId ? ready.find((f) => f.id === featureId) : ready[0];
+  if (!feature) throw new Error("No eligible feature for this assignment");
   let handoff;
   const work = checkout(store.dir, m.head);
   try {
@@ -359,11 +397,11 @@ async function runWorker(store: Store, m: Mission, attempt: string) {
   m.handoffs.push(handoff);
   m.head = handoff.candidate;
   handoffFindings(m, handoff, true);
-  if (!pending(m).length) m.stage = "scrutiny";
+  if (!eligibleFeatures(m).length) m.stage = "scrutiny";
   store.prepare(m, handoff);
   recoverPrepared(store);
 }
-async function correct(store: Store, m: Mission) {
+export function failedResults(m: Mission) {
   const fixes = m.corrections.filter((f) => f.milestoneIndex === m.milestone);
   if (fixes.length >= m.project.maxCorrections)
     throw new Error("Correction limit reached; operator decision required");
@@ -372,6 +410,10 @@ async function correct(store: Store, m: Mission) {
     currentReport(m, validationRole(m)),
   ].flatMap((r) => r?.results.filter((x) => x.verdict === "fail") || []);
   if (!findings.length) throw new Error("No actionable findings");
+  return findings;
+}
+async function correct(store: Store, m: Mission) {
+  const findings = failedResults(m);
   const required = [...new Set(findings.map((x) => x.id))];
   const fixture = featureTestFixture(
     { fulfills: required, fixFor: m.head },
@@ -407,7 +449,23 @@ async function correct(store: Store, m: Mission) {
       dependsOn: z.array(z.enum(completed)),
     }),
   );
+  saveCorrection(store, m, proposal, required, planner.id);
+}
+export function saveCorrection(
+  store: Store,
+  m: Mission,
+  proposal: Omit<Feature, "fulfills">,
+  required: string[],
+  author: string,
+) {
   const feature = { ...proposal, fulfills: required };
+  if (
+    !Object.hasOwn(m.project.skills, feature.skill) ||
+    feature.files.some((path) => !m.project.productFiles.includes(path))
+  )
+    throw new Error(
+      "Corrective feature exceeds the approved project or skill scope",
+    );
   const all = [...m.milestones.flatMap((s) => s.features), ...m.corrections];
   if (
     all.some((f) => f.id === feature.id) ||
@@ -436,7 +494,7 @@ async function correct(store: Store, m: Mission) {
         m,
         "follow_up",
         "Implement the corrective feature and re-run both validators.",
-        planner.id,
+        author,
         feature.id,
       );
   m.stage = "worker";
@@ -445,12 +503,21 @@ async function correct(store: Store, m: Mission) {
     revision: m.revision,
   });
 }
-export async function step(store: Store, expectedVersion?: number) {
+export async function step(
+  store: Store,
+  expectedVersion?: number,
+  assignmentId?: string,
+) {
   return store.exclusive(async () => {
     recoverPrepared(store);
     const m = store.read();
     if (expectedVersion !== undefined && expectedVersion !== m.version)
       return m;
+    const assignment = m.assignment;
+    if (m.client && (!assignment || assignment.id !== assignmentId))
+      throw new Error(
+        "The active chat must dispatch an assignment for this mission",
+      );
     if (
       store.db.prepare("SELECT 1 FROM signal WHERE name='pause'").get() &&
       !m.paused
@@ -473,11 +540,13 @@ export async function step(store: Store, expectedVersion?: number) {
     if (previous?.kind === "dispatch_started")
       store.event("dispatch_interrupted", JSON.parse(String(previous.data)));
     const dispatch = {
-      id: randomUUID(),
-      stage: m.stage,
+      id: assignment?.id ?? randomUUID(),
+      stage: assignment?.role ?? m.stage,
       candidate: m.head,
       revision: m.revision,
-      feature: m.stage === "worker" ? pending(m)[0]?.id : undefined,
+      feature:
+        assignment?.feature ??
+        (m.stage === "worker" ? eligibleFeatures(m)[0]?.id : undefined),
     };
     store.event("dispatch_started", dispatch);
     const heartbeat = setInterval(
@@ -485,6 +554,16 @@ export async function step(store: Store, expectedVersion?: number) {
       15_000,
     ).unref();
     try {
+      // The outcome and removal of its assignment share the same durable checkpoint.
+      // A process lost before that checkpoint can recover only this assignment.
+      delete m.assignment;
+      if (
+        assignment &&
+        (assignment.candidate !== m.head ||
+          assignment.revision !== m.revision ||
+          !availableRoles(m).includes(assignment.role))
+      )
+        throw new Error("The assigned role, revision or candidate is stale");
       if (m.stage === "draft") {
         await draft(store, m);
         return m;
@@ -503,11 +582,12 @@ export async function step(store: Store, expectedVersion?: number) {
         ) !== m.head
       )
         throw new Error("Mission branch differs from the accepted commit");
-      if (m.stage === "worker") await runWorker(store, m, dispatch.id);
+      if (m.stage === "worker")
+        await runWorker(store, m, dispatch.id, assignment?.feature);
       else if (m.stage === "correct") await correct(store, m);
       else if (m.stage === "triage") await triage(store, m);
       else {
-        const role = m.stage,
+        const role = assignment?.role ?? m.stage,
           work = checkout(store.dir, m.head);
         const report =
           role === "scrutiny"
@@ -516,13 +596,23 @@ export async function step(store: Store, expectedVersion?: number) {
               ? validateCli(store, m, work)
               : await userTest(store, m, work);
         const ids = dueAssertions(m).map((a) => a.id);
+        if (assignment) report.assignment = assignment.id;
         validateResults(ids, report.results);
         m.reports.push(report);
         reportFindings(m, report);
-        if (report.results.some((r) => r.verdict === "inconclusive"))
+        if (report.results.some((r) => r.verdict === "inconclusive")) {
+          if (assignment) m.stage = report.role;
           m.blocked =
             "Validation was inconclusive. Inspect the assertion observations and resume after resolving the blocker.";
-        else if (role === "scrutiny") m.stage = validationRole(m);
+        } else if (assignment) {
+          if (m.firstValidator) {
+            delete m.firstValidator;
+            validateGate(m);
+          } else {
+            m.firstValidator = report.role;
+            m.stage = role === "scrutiny" ? validationRole(m) : "scrutiny";
+          }
+        } else if (role === "scrutiny") m.stage = validationRole(m);
         else validateGate(m);
         store.persist(m, "validation", report);
       }
@@ -530,8 +620,11 @@ export async function step(store: Store, expectedVersion?: number) {
     } catch (e) {
       // Resume from the latest durable checkpoint, including a contract drafted before decomposition.
       const durable = store.read();
+      delete durable.assignment;
+      if (assignment) durable.stage = assignment.role;
       durable.blocked = e instanceof Error ? e.message : String(e);
       store.persist(durable, "blocked", {
+        assignment: assignment?.id,
         stage: durable.stage,
         candidate: durable.head,
         reason: durable.blocked,
@@ -567,6 +660,10 @@ export async function control(store: Store, action: string, args: string[]) {
   return store.exclusive(async () => {
     recoverPrepared(store);
     const m = store.read();
+    if (m.assignment && ["revise", "revalidate"].includes(action))
+      throw new Error(
+        "Wait for the assigned agent before changing its revision or validation stage",
+      );
     if (action === "approve") {
       if (
         m.stage !== "approval" ||
@@ -593,6 +690,7 @@ export async function control(store: Store, action: string, args: string[]) {
           "Specify a reason while a milestone is under validation or correction",
         );
       m.stage = "scrutiny";
+      delete m.firstValidator;
       m.blocked = null;
     } else if (action === "answer") {
       if (
@@ -625,10 +723,13 @@ export async function control(store: Store, action: string, args: string[]) {
       m.milestones = [];
       m.milestone = 0;
       m.corrections = [];
+      delete m.firstValidator;
+      delete m.assignment;
       delete m.triageReturn;
       m.blocked = null;
     } else if (action === "model") {
-      if (m.routing) throw new Error("The plugin proposal pins its model routing");
+      if (m.routing)
+        throw new Error("The plugin proposal pins its model routing");
       const [role, model, effort] = args;
       if (
         !["worker", "browser", "scrutiny", "orchestrator"].includes(role) ||

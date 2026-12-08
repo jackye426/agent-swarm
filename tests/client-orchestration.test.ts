@@ -1,0 +1,527 @@
+import assert from "node:assert/strict";
+import { randomUUID } from "node:crypto";
+import { spawnSync } from "node:child_process";
+import { EventEmitter, once } from "node:events";
+import { cpSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { createServer, type Server } from "node:http";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { test, type TestContext } from "node:test";
+import { setTimeout as delay } from "node:timers/promises";
+import { Client } from "@modelcontextprotocol/sdk/client/index.js";
+import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
+import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
+import { assignAgent, clientView } from "../src/client-orchestration.ts";
+import { git } from "../src/git.ts";
+import { missionHttp } from "../src/mcp.ts";
+import { step } from "../src/mission.ts";
+import { PluginRunner } from "../src/plugin-runner.ts";
+import type { DispatchRole } from "../src/types.ts";
+
+const example = join(import.meta.dirname, "../examples/importer");
+const agents = {
+  single: {
+    path: "record.mjs",
+    test: "test/record.test.mjs",
+    expected: { savedId: "R-17", savedName: "Fern Lake" },
+    code: "export function toRecord(id, name) { return { id, name }; }",
+  },
+  batch: {
+    path: "batch.mjs",
+    test: "test/batch.test.mjs",
+    expected: {
+      enabled: true,
+      count: 2,
+      firstId: "R-17",
+      lastName: "Iris Hill",
+    },
+    code: "export const batchEnabled = true; export function batchRows(rows) { return rows; }",
+  },
+  repair: {
+    path: "storage.mjs",
+    test: "test/storage.test.mjs",
+    expected: { singleId: "R-17", lastId: "R-29" },
+    code: "export function rowsToStore(rows) { return rows; }",
+  },
+};
+function feature(id: keyof typeof agents) {
+  return {
+    id,
+    skill: "records",
+    files: [agents[id].path],
+    dependsOn: [],
+    description: "Preserve the input fields in the " + id + " case.",
+    expectedBehavior: "Store each requested record exactly.",
+    verificationSteps: "Check the output and persisted records.",
+  };
+}
+
+async function listen(t: TestContext, server: Server) {
+  await new Promise<void>((ok) => server.listen(0, "127.0.0.1", ok));
+  t.after(() => {
+    server.closeAllConnections();
+    server.close();
+  });
+  const address = server.address();
+  assert.ok(address && typeof address !== "string");
+  return "http://127.0.0.1:" + address.port;
+}
+
+test("a chat can inspect a fresh mission before any model route or credential is configured", async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "taskgraph-chat-draft-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const oldHome = process.env.TASKGRAPH_HOME;
+  process.env.TASKGRAPH_HOME = join(dir, "registry");
+  t.after(() => {
+    if (oldHome === undefined) delete process.env.TASKGRAPH_HOME;
+    else process.env.TASKGRAPH_HOME = oldHome;
+  });
+  const repo = join(dir, "source");
+  cpSync(join(example, "app"), repo, { recursive: true });
+  git(repo, "init", "-qb", "main");
+  git(repo, "add", ".");
+  git(repo, "commit", "-qm", "Draft planning fixture");
+  const config = join(dir, "runner.json");
+  writeFileSync(
+    config,
+    JSON.stringify({
+      stateDir: "missions",
+      projects: { importer: { repo, manifest: join(example, "project.json") } },
+      primary: { provider: "chatgpt-plan" },
+      reviewers: { independent: {} },
+    }),
+  );
+  const runner = new PluginRunner(config);
+  t.after(() => runner.close());
+  const draft = runner.plan(
+    randomUUID(),
+    "importer",
+    "Preserve input record IDs.",
+    "independent",
+    "client",
+  );
+  assert.equal(draft.stage, "draft");
+  assert.equal(draft.reviewer_profile, "independent");
+  assert.equal(draft.primary_model, undefined);
+  assert.ok(draft.inventory?.includes("storage.mjs"));
+  const store = runner.open(draft.mission_id);
+  t.after(() => store.close());
+  runner.recover();
+  await assert.rejects(step(store), /active chat/);
+  assert.deepEqual(
+    store.events().map((e) => e.kind),
+    ["created"],
+  );
+});
+
+test(
+  "two MCP clients orchestrate scoped agents, recover handoffs and repair a failed CLI assertion",
+  { timeout: 90_000 },
+  async (t) => {
+    if (
+      spawnSync("bwrap", [
+        "--unshare-user",
+        "--ro-bind",
+        "/",
+        "/",
+        "--",
+        "/bin/true",
+      ]).status !== 0
+    )
+      return t.skip("requires a working Bubblewrap sandbox");
+    const dir = mkdtempSync(join(tmpdir(), "taskgraph-chat-led-"));
+    t.after(() => rmSync(dir, { recursive: true, force: true }));
+    const env = {
+      TASKGRAPH_HOME: join(dir, "registry"),
+      TASKGRAPH_CLIENT_TEST_KEY: "test-reviewer",
+    };
+    for (const [name, value] of Object.entries(env)) {
+      const previous = process.env[name];
+      process.env[name] = value;
+      t.after(() => {
+        if (previous === undefined) delete process.env[name];
+        else process.env[name] = previous;
+      });
+    }
+    const calls: { model: string; keyed: boolean }[] = [];
+    const worker = new EventEmitter();
+    const started = once(worker, "started"),
+      finish = once(worker, "finish");
+    t.after(() => {
+      worker.emit("finish");
+    });
+    let partial = true,
+      retryVerifier = true;
+    const modelUrl = await listen(
+      t,
+      createServer(async (req, res) => {
+        const chunks = [];
+        for await (const chunk of req) chunks.push(chunk);
+        const { messages, model } = JSON.parse(
+          Buffer.concat(chunks).toString(),
+        );
+        const prompt: string = messages.at(-1).content;
+        calls.push({
+          model,
+          keyed: req.headers.authorization === "Bearer test-reviewer",
+        });
+        if (calls.length === 1) {
+          worker.emit("started");
+          await finish;
+        }
+        let reply;
+        if (model === "review") {
+          if (retryVerifier) {
+            retryVerifier = false;
+            res.writeHead(503).end();
+            return;
+          }
+          reply = {
+            summary: "Reviewed the current candidate.",
+            defects: [],
+            coverageNotes: [],
+          };
+        } else {
+          const data = JSON.parse(
+            messages[1].content
+              .split("\nResponse schema:")[0]
+              .split("\n")
+              .at(-1),
+          );
+          const id = data.feature.id as keyof typeof agents;
+          const item = agents[id];
+          if (prompt.includes("Design ONE"))
+            reply = {
+              path: item.test,
+              title: "Observed " + id,
+              expected: item.expected,
+            };
+          else if (prompt.includes("Implement the smallest"))
+            reply = {
+              files: [{ path: item.path, content: item.code }],
+              expectedBehavior: "Preserve the input records.",
+            };
+          else if (prompt.includes("Hand back")) {
+            reply = {
+              outcome: partial ? "partial" : "success",
+              completed: "Tested the " + id + " behavior.",
+              remaining: partial
+                ? ["Repeat the batch change in a fresh attempt."]
+                : [],
+              issues: partial
+                ? [
+                    {
+                      severity: "suggestion",
+                      description: "Consider an optional display command.",
+                    },
+                  ]
+                : [],
+              skillFeedback: {
+                followed: true,
+                deviations: [],
+                suggestions: [],
+              },
+            };
+            partial = false;
+          } else {
+            res.writeHead(400).end("Unexpected worker prompt");
+            return;
+          }
+        }
+        res.setHeader("content-type", "application/json");
+        res.end(
+          JSON.stringify({
+            choices: [{ message: { content: JSON.stringify(reply) } }],
+          }),
+        );
+      }),
+    );
+    const repo = join(dir, "repo");
+    cpSync(join(example, "app"), repo, { recursive: true });
+    git(repo, "init", "-qb", "main");
+    git(repo, "add", ".");
+    git(repo, "commit", "-qm", "Importer starter");
+    const config = join(dir, "runner.json");
+    writeFileSync(
+      config,
+      JSON.stringify({
+        stateDir: "missions",
+        projects: {
+          importer: { repo, manifest: join(example, "project.json") },
+        },
+        primary: { provider: "local", model: "builder", url: modelUrl },
+        reviewers: {
+          independent: {
+            model: "review",
+            url: modelUrl,
+            keyEnv: "TASKGRAPH_CLIENT_TEST_KEY",
+          },
+        },
+      }),
+    );
+    const runner = new PluginRunner(config);
+    t.after(() => runner.close());
+    const token = "authenticated-client-test-connection".repeat(2);
+    const httpUrl = await listen(t, missionHttp(runner, token));
+    const stdio = new Client({ name: "stdio-orchestrator-test", version: "1" });
+    await stdio.connect(
+      new StdioClientTransport({
+        command: process.execPath,
+        args: [join(import.meta.dirname, "../src/mcp.ts"), "--stdio"],
+        env: {
+          ...env,
+          TASKGRAPH_RUNNER_CONFIG: config,
+          PATH: process.env.PATH!,
+        },
+      }),
+    );
+    t.after(() => stdio.close());
+    const http = new Client({ name: "http-orchestrator-test", version: "1" });
+    await http.connect(
+      new StreamableHTTPClientTransport(new URL(httpUrl + "/mcp"), {
+        requestInit: {
+          headers: {
+            authorization: "Bearer " + token,
+            origin: "https://chatgpt.com",
+          },
+        },
+      }),
+    );
+    t.after(() => http.close());
+    let client = stdio;
+    async function call(name: string, args: Record<string, unknown>) {
+      const result = await client.callTool({ name, arguments: args });
+      if (result.isError) throw new Error(JSON.stringify(result.content));
+      return result.structuredContent as ReturnType<PluginRunner["status"]> &
+        ReturnType<typeof clientView>;
+    }
+    const open = {
+      request_id: randomUUID(),
+      project: "importer",
+      reviewer_profile: "independent",
+      brief: "Store single and batch records accurately.",
+    };
+    const draft = await call("open_mission", open);
+    const mission_id = draft.mission_id;
+    assert.equal((await call("open_mission", open)).mission_id, mission_id);
+    assert.equal(draft.primary_model, undefined);
+    assert.match(draft.files!["GUIDE.md"], /records.json/);
+    await assert.rejects(
+      call("get_mission", { mission_id, paths: ["../runner.json"] }),
+      /scoped/,
+    );
+    const source = await call("get_mission", {
+      mission_id,
+      paths: ["storage.mjs"],
+    });
+    assert.match(source.files!["storage.mjs"], /pending/);
+    const assertions = ["SINGLE", "BATCH"].map((id) => ({
+      id,
+      outcome: "The importer persists the complete input records.",
+      evidenceCase: id,
+    }));
+    const features = [
+      { ...feature("single"), fulfills: ["SINGLE"] },
+      { ...feature("batch"), fulfills: ["BATCH"] },
+    ];
+    const plan = {
+      mission_id,
+      version: draft.version,
+      contract: { assertions },
+      milestones: [{ id: "import", title: "Import records", features }],
+    };
+    const bad = structuredClone(plan);
+    bad.milestones[0].features[0].files = ["storage.mjs"];
+    await assert.rejects(call("submit_plan", bad), /file scope/);
+    const proposal = await call("submit_plan", plan);
+    assert.equal(proposal.primary_model, "builder");
+    assert.equal(proposal.reviewer_model, "review");
+    const revision = proposal.revision!;
+    const fixed = { mission_id, revision };
+    const store = runner.open(mission_id);
+    t.after(() => store.close());
+    await assert.rejects(step(store), /active chat/);
+    await assert.rejects(
+      call("dispatch_agent", {
+        ...fixed,
+        version: proposal.version,
+        role: "worker",
+        feature_id: "single",
+      }),
+      /unavailable/,
+    );
+    await assert.rejects(
+      call("approve_and_start", { mission_id, revision: "0".repeat(64) }),
+      /stale/,
+    );
+    let state = await call("approve_and_start", fixed);
+    assert.equal(state.active_assignment, null);
+    assert.equal(calls.length, 0);
+    assert.deepEqual(
+      state.eligible_features.map((f) => f.id),
+      ["single", "batch"],
+    );
+    function args(role: DispatchRole, feature_id?: string) {
+      return { ...fixed, version: state.version, role, feature_id };
+    }
+    async function waitFor(id: string) {
+      for (let i = 0; i < 300; i++) {
+        const current = await call("get_mission", {
+          mission_id,
+          assignment_id: id,
+        });
+        if (current.result) return current;
+        await delay(50);
+      }
+      throw new Error("Assignment did not return a result: " + id);
+    }
+    async function run(role: DispatchRole, feature_id?: string) {
+      const receipt = await call("dispatch_agent", args(role, feature_id));
+      return waitFor(receipt.assignment!.id);
+    }
+    await assert.rejects(call("dispatch_agent", args("cli")), /unavailable/);
+    await assert.rejects(
+      call("dispatch_agent", args("worker", "unknown")),
+      /eligible/,
+    );
+    const first = args("worker", "batch");
+    const receipt = await call("dispatch_agent", first);
+    await started;
+    await stdio.close();
+    client = http;
+    const inFlight = await call("dispatch_agent", first);
+    assert.equal(inFlight.active_assignment, receipt.assignment!.id);
+    assert.equal(inFlight.result, null);
+    worker.emit("finish");
+    state = await waitFor(receipt.assignment!.id);
+    assert.equal(state.result.outcome, "partial");
+    assert.equal(state.stage, "triage");
+    assert.equal(state.result.candidate, draft.commit);
+    assert.ok(state.result.patchEvidence);
+    assert.equal(
+      (await call("dispatch_agent", first)).assignment?.id,
+      receipt.assignment?.id,
+    );
+    await assert.rejects(
+      call("dispatch_agent", { ...first, feature_id: "single" }),
+      /different agent/,
+    );
+    const unfinished = state.findings.find((f) => f.kind === "unfinished")!;
+    const advisory = state.findings.find((f) => f.kind === "advisory")!;
+    state = await call("decide_finding", {
+      ...fixed,
+      version: state.version,
+      finding_id: unfinished.id,
+      action: "retry",
+      reason: "Retry the saved partial handoff.",
+    });
+    state = await call("decide_finding", {
+      ...fixed,
+      version: state.version,
+      finding_id: advisory.id,
+      action: "dismiss",
+      reason: "Display commands are outside the brief.",
+    });
+    state = await run("worker", "batch");
+    assert.equal(state.result.kind, "worker_accepted");
+    runner.recover();
+    assert.deepEqual(
+      (await call("get_mission", { mission_id })).eligible_features.map(
+        (f) => f.id,
+      ),
+      ["single"],
+    );
+    // Simulate the MCP process dying after recording the assignment and before launching it.
+    const queued = await assignAgent(
+      store,
+      state.version,
+      revision,
+      "worker",
+      "single",
+    );
+    const restarted = new PluginRunner(config);
+    try {
+      restarted.recover();
+      state = await waitFor(queued.id);
+    } finally {
+      restarted.close();
+    }
+    assert.deepEqual(state.available_roles, ["scrutiny", "cli"]);
+    state = await run("cli");
+    assert.deepEqual(
+      state.result.results.map((r: { verdict: string }) => r.verdict),
+      ["fail", "pass"],
+    );
+    const failed = state.assignment!.id;
+    assert.deepEqual(state.available_roles, ["scrutiny"]);
+    await assert.rejects(call("dispatch_agent", args("cli")), /unavailable/);
+    state = await run("scrutiny");
+    assert.match(state.blocked!, /503/);
+    state = await call("resume_mission", {
+      ...fixed,
+      version: state.version,
+      reason: "The reviewer service is available.",
+    });
+    state = await run("scrutiny");
+    assert.equal(state.stage, "correct");
+    const required = state.findings.find((f) => f.kind === "required")!;
+    await assert.rejects(
+      call("decide_finding", {
+        ...fixed,
+        version: state.version,
+        finding_id: required.id,
+        action: "dismiss",
+        reason: "Ignore it.",
+      }),
+      /triage/,
+    );
+    const repair = { ...feature("repair"), dependsOn: ["single", "batch"] };
+    await assert.rejects(
+      call("submit_correction", {
+        ...fixed,
+        version: state.version,
+        feature: { ...repair, files: ["import.mjs"] },
+      }),
+      /scope/,
+    );
+    state = await call("submit_correction", {
+      ...fixed,
+      version: state.version,
+      feature: repair,
+    });
+    assert.deepEqual(state.eligible_features[0].fulfills, ["SINGLE"]);
+    state = await run("worker", "repair");
+    const repaired = state.commit;
+    state = await run("scrutiny");
+    assert.equal(state.stage, "cli");
+    state = await run("cli");
+    assert.equal(state.stage, "complete");
+    assert.equal(state.result.candidate, repaired);
+    assert.deepEqual(
+      state.result.results.map((r: { verdict: string }) => r.verdict),
+      ["pass", "pass"],
+    );
+    assert.match(
+      (await call("get_mission", { mission_id, assignment_id: failed })).result
+        .results[0].observed,
+      /pending/,
+    );
+    assert.deepEqual(
+      calls.map((c) => c.keyed),
+      calls.map((c) => c.model === "review"),
+    );
+    assert.equal(
+      store
+        .events()
+        .filter(
+          (e) => e.kind === "session_started" && e.data.role === "orchestrator",
+        ).length,
+      0,
+    );
+    assert.equal(
+      store.events().filter((e) => e.kind === "dispatch_started").length,
+      9,
+    );
+    assert.equal(git(repo, "rev-parse", "HEAD"), draft.commit);
+  },
+);

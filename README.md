@@ -1,6 +1,6 @@
 # TaskGraph Missions
 
-Use the private [ChatGPT plugin](docs/chatgpt-plugin.md) to approve a mission in chat, run it on your Linux host, and inspect the failed and repaired commits. The runner can use an authorized ChatGPT plan for fresh worker sessions and a separately keyed model for code scrutiny.
+Claude Code and ChatGPT can orchestrate missions through the private MCP plugin. The active chat writes the plan, takes it to the user for approval, assigns fresh workers and validators, and reads their handoffs. The Linux runner keeps the Git history and enforces the independent checks. Code scrutiny can use its own model and API key. [Plugin setup and workflow](docs/chatgpt-plugin.md)
 
 TaskGraph Missions builds and tests local Node.js web apps and command-line tools. You approve a contract describing observable behavior and a plan for delivering it. Fresh model sessions implement the features. Before advancing each milestone, the runner checks the accepted Git commit through the user interface named in the contract. [Booking demo](#run-the-booking-test) · [Importer demo](#run-the-importer-test) · [Mission Control](#mission-control) · [Rewrite plan](plans/taskgraph-factory-clean-rewrite.md)
 

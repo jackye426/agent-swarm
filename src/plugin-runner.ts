@@ -4,13 +4,25 @@ import { dirname, join, resolve } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { z } from "zod";
 import { modelEndpoint } from "./agent.ts";
+import {
+  assignAgent,
+  checkClientVersion,
+  clientPlanSchema,
+  clientView,
+  submitPlan,
+} from "./client-orchestration.ts";
 import { safePath } from "./git.ts";
-import { control, initialize } from "./mission.ts";
+import {
+  control,
+  initialize,
+  proposalDigest,
+  recoverPrepared,
+} from "./mission.ts";
 import { ensureJob } from "./plugin-job.ts";
 import { registerMission } from "./registry.ts";
 import { missionReview } from "./review.ts";
 import { Store } from "./store.ts";
-import type { Mission } from "./types.ts";
+import type { DispatchRole, Mission, MissionRouting } from "./types.ts";
 
 const label = z.string().regex(/^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/);
 const model = z.string().trim().min(1);
@@ -43,32 +55,42 @@ const configSchema = z.strictObject({
     }),
   ),
 });
-function view(m: Mission) {
-  return {
-    mission_id: m.id,
-    project: m.routing?.project,
-    stage: m.stage,
-    revision: m.revision || null,
-    approved: m.approved,
-    commit: m.head,
-    milestone: m.milestones[m.milestone]?.title ?? null,
-    paused: m.paused,
-    blocked: m.blocked,
-    reviewer_profile: m.routing?.reviewer.profile,
-    reviewer_model: m.routing?.reviewer.model,
-    primary_model: m.routing?.primary.model,
-    primary_provider: m.routing?.primary.provider,
-    proposal:
-      m.stage === "approval"
-        ? {
-            brief: m.brief,
-            starting_commit: m.proposalBase,
-            contract: m.contract,
-            milestones: m.milestones,
-            project_manifest: m.project,
-          }
-        : undefined,
-  };
+function view(store: Store, assignmentId?: string, paths?: string[]) {
+  store.db.exec("BEGIN");
+  try {
+    const m = store.read();
+    return {
+      mission_id: m.id,
+      version: m.version,
+      orchestration: m.client ? "client" : "runner",
+      ...(m.client ? clientView(store, m, assignmentId, paths) : {}),
+      project: m.routing?.project ?? m.client?.project,
+      stage: m.stage,
+      revision: m.revision || null,
+      approved: m.approved,
+      commit: m.head,
+      milestone: m.milestones[m.milestone]?.title ?? null,
+      paused: m.paused,
+      blocked: m.blocked,
+      reviewer_profile:
+        m.routing?.reviewer.profile ?? m.client?.reviewerProfile,
+      reviewer_model: m.routing?.reviewer.model,
+      primary_model: m.routing?.primary.model,
+      primary_provider: m.routing?.primary.provider,
+      proposal:
+        m.stage === "approval"
+          ? {
+              brief: m.brief,
+              starting_commit: m.proposalBase,
+              contract: m.contract,
+              milestones: m.milestones,
+              project_manifest: m.project,
+            }
+          : undefined,
+    };
+  } finally {
+    store.db.exec("COMMIT");
+  }
 }
 
 export class PluginRunner {
@@ -130,17 +152,54 @@ export class PluginRunner {
       }
     }
   }
-  plan(request: string, project: string, brief: string, profile: string) {
+  private routes(project: string, profile: string): MissionRouting {
+    const selected = this.config.primary;
+    const reviewer = this.config.reviewers[profile];
+    if (!reviewer)
+      throw new Error("The registered reviewer profile is unavailable");
+    const primaryModel = selected.model || process.env.TASKGRAPH_MODEL;
+    const reviewModel = reviewer.model || process.env.TASKGRAPH_SCRUTINY_MODEL;
+    const reviewUrl = reviewer.url || process.env.TASKGRAPH_SCRUTINY_MODEL_URL;
+    if (!primaryModel)
+      throw new Error(
+        "Select a primary model in runner.json or TASKGRAPH_MODEL",
+      );
+    if (!reviewModel || !reviewUrl)
+      throw new Error(
+        "Configure this reviewer or set TASKGRAPH_SCRUTINY_MODEL and TASKGRAPH_SCRUTINY_MODEL_URL on the runner",
+      );
+    modelEndpoint(reviewUrl);
+    return {
+      project,
+      primary: { ...selected, model: primaryModel },
+      reviewer: {
+        profile,
+        model: reviewModel,
+        url: reviewUrl,
+        keyEnv: reviewer.keyEnv,
+      },
+    };
+  }
+  plan(
+    request: string,
+    project: string,
+    brief: string,
+    profile: string,
+    mode?: "client",
+  ) {
     if (
       !Object.hasOwn(this.config.projects, project) ||
       !Object.hasOwn(this.config.reviewers, profile)
     )
       throw new Error("Unknown registered project or reviewer profile");
-    const source = this.config.projects[project],
-      reviewer = this.config.reviewers[profile];
+    const source = this.config.projects[project];
     brief = brief.trim();
     const fingerprint = createHash("sha256")
-      .update(JSON.stringify([project, brief, profile]))
+      .update(
+        JSON.stringify(
+          mode ? [project, brief, profile, mode] : [project, brief, profile],
+        ),
+      )
       .digest("hex");
     let store: Store | undefined;
     this.index.exec("BEGIN IMMEDIATE");
@@ -151,42 +210,20 @@ export class PluginRunner {
       if (previous) {
         if (previous.fingerprint !== fingerprint)
           throw new Error(
-            "This request ID already belongs to a different brief, project or reviewer",
+            "This request ID already belongs to a different brief, project, reviewer or orchestration mode",
           );
         store = this.open(String(previous.mission));
       } else {
-        const selected = this.config.primary;
-        const primaryModel = selected.model || process.env.TASKGRAPH_MODEL;
-        const reviewModel =
-          reviewer.model || process.env.TASKGRAPH_SCRUTINY_MODEL;
-        const reviewUrl =
-          reviewer.url || process.env.TASKGRAPH_SCRUTINY_MODEL_URL;
-        if (!primaryModel)
-          throw new Error(
-            "Select a primary model in runner.json or TASKGRAPH_MODEL",
-          );
-        if (!reviewModel || !reviewUrl)
-          throw new Error(
-            "Configure this reviewer or set TASKGRAPH_SCRUTINY_MODEL and TASKGRAPH_SCRUTINY_MODEL_URL on the runner",
-          );
-        modelEndpoint(reviewUrl);
-        if (!process.env[reviewer.keyEnv])
+        const routing = mode ? undefined : this.routes(project, profile);
+        if (routing && !process.env[routing.reviewer.keyEnv])
           throw new Error("The configured reviewer key is unavailable");
         store = initialize(
           join(this.state, randomUUID()),
           source.repo,
           { text: brief },
           source.manifest,
-          {
-            project,
-            primary: { ...selected, model: primaryModel },
-            reviewer: {
-              profile,
-              model: reviewModel,
-              url: reviewUrl,
-              keyEnv: reviewer.keyEnv,
-            },
-          },
+          routing,
+          mode ? { project, reviewerProfile: profile } : undefined,
         );
         this.index
           .prepare("INSERT INTO requests VALUES (?,?,?,?)")
@@ -201,7 +238,7 @@ export class PluginRunner {
     }
     try {
       ensureJob(store);
-      return view(store.read());
+      return view(store);
     } finally {
       store.close();
     }
@@ -220,15 +257,72 @@ export class PluginRunner {
         }
       }
       ensureJob(store);
-      return view(store.read());
+      return view(store);
     } finally {
       store.close();
     }
   }
-  status(id: string) {
+  status(id: string, assignmentId?: string, paths?: string[]) {
     const store = this.open(id);
     try {
-      return view(store.read());
+      return view(store, assignmentId, paths);
+    } finally {
+      store.close();
+    }
+  }
+  submit(
+    id: string,
+    version: number,
+    proposal: z.infer<typeof clientPlanSchema>,
+  ) {
+    return this.editClient(id, version, undefined, (store, m) => {
+      const client = m.client!;
+      m.routing = this.routes(client.project, client.reviewerProfile);
+      submitPlan(store, m, proposal);
+    });
+  }
+  async editClient(
+    id: string,
+    version: number,
+    revision: string | undefined,
+    edit: (store: Store, m: Mission) => void,
+  ) {
+    const store = this.open(id);
+    try {
+      return await store.exclusive(async () => {
+        recoverPrepared(store);
+        const m = store.read();
+        checkClientVersion(m, version);
+        if (
+          revision !== undefined &&
+          (revision !== m.approved || proposalDigest(m) !== revision)
+        )
+          throw new Error("The requested revision is stale or unapproved");
+        edit(store, m);
+        return view(store);
+      });
+    } finally {
+      store.close();
+    }
+  }
+  async dispatch(
+    id: string,
+    version: number,
+    revision: string,
+    role: DispatchRole,
+    feature?: string,
+  ) {
+    const store = this.open(id);
+    try {
+      const assigned = await assignAgent(
+        store,
+        version,
+        revision,
+        role,
+        feature,
+      );
+      ensureJob(store);
+      return view(store, assigned.id);
     } finally {
       store.close();
     }

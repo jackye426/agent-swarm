@@ -267,15 +267,26 @@ test("authenticated HTTP advertises only registered project tools and rejects un
   const client = new Client({ name: "test", version: "1.0.0" });
   await client.connect(
     new StreamableHTTPClientTransport(url, {
-      requestInit: { headers: { authorization: "Bearer " + token } },
+      requestInit: {
+        headers: {
+          authorization: "Bearer " + token,
+          origin: "https://claude.ai",
+        },
+      },
     }),
   );
   t.after(() => client.close());
   assert.deepEqual((await client.listTools()).tools.map((x) => x.name).sort(), [
     "approve_and_start",
+    "decide_finding",
+    "dispatch_agent",
     "get_mission",
+    "open_mission",
     "plan_mission",
+    "resume_mission",
     "review_mission",
+    "submit_correction",
+    "submit_plan",
   ]);
   const missing = await client.callTool({
     name: "get_mission",

@@ -1,7 +1,7 @@
 {
   "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
   "name": "taskgraph-missions",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Plan, approve, and review TaskGraph software missions on your private runner.",
   "extensions": {
     "com.openai": {

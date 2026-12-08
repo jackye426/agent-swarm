@@ -12,7 +12,7 @@ export class Store {
     if (!create && !existsSync(file))
       throw new Error("Mission database does not exist: " + dir);
     this.db = new DatabaseSync(file);
-    this.db.exec("PRAGMA synchronous=FULL; PRAGMA busy_timeout=3000");
+    this.db.exec("PRAGMA busy_timeout=3000; PRAGMA synchronous=FULL");
     if (create)
       this.db.exec(`
       CREATE TABLE state (id INTEGER PRIMARY KEY CHECK(id=1), body TEXT NOT NULL);
@@ -87,6 +87,7 @@ export class Store {
         milestones: m.milestones,
         project: m.project,
         routing: m.routing,
+        client: m.client,
       }),
     );
     this.persist(m, "proposal", { revision: m.revision });
