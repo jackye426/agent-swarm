@@ -43,14 +43,16 @@ import {
   validateResults,
   type Feature,
   type Mission,
+  type MissionRouting,
   type Role,
 } from "./types.ts";
 
 export function initialize(
   dir: string,
   source: string,
-  briefFile: string,
+  briefFile: string | { text: string },
   config: string,
+  routing?: MissionRouting,
 ) {
   const project = projectSchema.parse(JSON.parse(readFileSync(config, "utf8")));
   if (project.cliCases) {
@@ -87,7 +89,9 @@ export function initialize(
       .some((p) => !project.productFiles.includes(p))
   )
     throw new Error("Initial file scope exceeds the project manifest");
-  const brief = readFileSync(briefFile, "utf8").trim();
+  const brief = (
+    typeof briefFile === "string" ? readFileSync(briefFile, "utf8") : briefFile.text
+  ).trim();
   if (!brief || brief.length > 24_000)
     throw new Error("Expected a brief of 1–24000 characters");
   const src = realpathSync(source);
@@ -129,6 +133,7 @@ export function initialize(
       handoffs: [],
       reports: [],
       models: {},
+      routing,
     };
     store.persist(m, "created", { head, branch });
     return store;
@@ -147,6 +152,7 @@ export function proposalDigest(m: Mission) {
         milestones: m.milestones,
         project: m.project,
         proposalBase: m.proposalBase,
+        routing: m.routing,
       }),
     )
     .digest("hex");
@@ -622,6 +628,7 @@ export async function control(store: Store, action: string, args: string[]) {
       delete m.triageReturn;
       m.blocked = null;
     } else if (action === "model") {
+      if (m.routing) throw new Error("The plugin proposal pins its model routing");
       const [role, model, effort] = args;
       if (
         !["worker", "browser", "scrutiny", "orchestrator"].includes(role) ||

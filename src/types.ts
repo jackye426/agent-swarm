@@ -110,6 +110,13 @@ export type Milestone = z.infer<
 >["milestones"][number];
 export const roles = ["orchestrator", "worker", "scrutiny", "browser"] as const;
 export type Role = (typeof roles)[number];
+export type MissionRouting = {
+  project: string;
+  primary:
+    | { provider: "chatgpt-plan"; model: string }
+    | { provider: "local"; model: string; url: string };
+  reviewer: { profile: string; model: string; url: string; keyEnv: string };
+};
 export type CommandResult = {
   command: string[];
   exitCode: number;
@@ -228,6 +235,7 @@ export interface Mission {
   findings?: Finding[];
   triageReturn?: "worker" | "validated";
   models: Partial<Record<Role, { model: string; effort?: string }>>;
+  routing?: MissionRouting;
 }
 export function unique(values: string[], description: string) {
   if (new Set(values).size !== values.length)

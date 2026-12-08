@@ -86,6 +86,7 @@ export class Store {
         contract: m.contract,
         milestones: m.milestones,
         project: m.project,
+        routing: m.routing,
       }),
     );
     this.persist(m, "proposal", { revision: m.revision });

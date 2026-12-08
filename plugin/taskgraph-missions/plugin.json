@@ -1,0 +1,18 @@
+{
+  "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
+  "name": "taskgraph-missions",
+  "version": "0.1.0",
+  "description": "Plan, approve, and review TaskGraph software missions on your private runner.",
+  "extensions": {
+    "com.openai": {
+      "interface": {
+        "displayName": "TaskGraph Missions",
+        "shortDescription": "Run and review code missions",
+        "longDescription": "Approve the behavior a change must deliver and review independent test evidence from a private Git checkout.",
+        "category": "Productivity",
+        "capabilities": ["Interactive"],
+        "defaultPrompt": "Plan a mission for a registered project and show me the proposal for approval."
+      }
+    }
+  }
+}

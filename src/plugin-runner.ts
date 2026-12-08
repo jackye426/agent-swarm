@@ -1,0 +1,302 @@
+import { createHash, randomUUID } from "node:crypto";
+import { mkdirSync, readFileSync } from "node:fs";
+import { dirname, join, resolve } from "node:path";
+import { DatabaseSync } from "node:sqlite";
+import { z } from "zod";
+import { modelEndpoint } from "./agent.ts";
+import { safePath } from "./git.ts";
+import { control, initialize } from "./mission.ts";
+import { ensureJob } from "./plugin-job.ts";
+import { registerMission } from "./registry.ts";
+import { missionReview } from "./review.ts";
+import { Store } from "./store.ts";
+import type { Mission } from "./types.ts";
+
+const label = z.string().regex(/^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/);
+const model = z.string().trim().min(1);
+const configSchema = z.strictObject({
+  stateDir: z.string().min(1),
+  projects: z.record(
+    label,
+    z.strictObject({ repo: z.string().min(1), manifest: z.string().min(1) }),
+  ),
+  primary: z.discriminatedUnion("provider", [
+    z.strictObject({
+      provider: z.literal("chatgpt-plan"),
+      model: model.optional(),
+    }),
+    z.strictObject({
+      provider: z.literal("local"),
+      model,
+      url: z.string().url(),
+    }),
+  ]),
+  reviewers: z.record(
+    label,
+    z.strictObject({
+      model: model.optional(),
+      url: z.string().url().optional(),
+      keyEnv: z
+        .string()
+        .regex(/^[A-Z_][A-Z0-9_]*$/)
+        .default("TASKGRAPH_SCRUTINY_MODEL_KEY"),
+    }),
+  ),
+});
+function view(m: Mission) {
+  return {
+    mission_id: m.id,
+    project: m.routing?.project,
+    stage: m.stage,
+    revision: m.revision || null,
+    approved: m.approved,
+    commit: m.head,
+    milestone: m.milestones[m.milestone]?.title ?? null,
+    paused: m.paused,
+    blocked: m.blocked,
+    reviewer_profile: m.routing?.reviewer.profile,
+    reviewer_model: m.routing?.reviewer.model,
+    primary_model: m.routing?.primary.model,
+    primary_provider: m.routing?.primary.provider,
+    proposal:
+      m.stage === "approval"
+        ? {
+            brief: m.brief,
+            starting_commit: m.proposalBase,
+            contract: m.contract,
+            milestones: m.milestones,
+            project_manifest: m.project,
+          }
+        : undefined,
+  };
+}
+
+export class PluginRunner {
+  config: z.infer<typeof configSchema>;
+  state: string;
+  index: DatabaseSync;
+  constructor(configPath: string) {
+    const base = dirname(resolve(configPath));
+    this.config = configSchema.parse(
+      JSON.parse(readFileSync(configPath, "utf8")),
+    );
+    for (const p of Object.values(this.config.projects)) {
+      p.repo = resolve(base, p.repo);
+      p.manifest = resolve(base, p.manifest);
+    }
+    if (
+      !Object.keys(this.config.projects).length ||
+      !Object.keys(this.config.reviewers).length
+    )
+      throw new Error("Configure at least one project and one reviewer");
+    if (this.config.primary.provider === "local")
+      modelEndpoint(this.config.primary.url, true);
+    for (const reviewer of Object.values(this.config.reviewers))
+      if (reviewer.url) modelEndpoint(reviewer.url);
+    this.state = resolve(base, this.config.stateDir);
+    mkdirSync(this.state, { recursive: true, mode: 0o700 });
+    this.index = new DatabaseSync(join(this.state, "plugin.sqlite"));
+    this.index.exec(
+      "PRAGMA busy_timeout=5000; CREATE TABLE IF NOT EXISTS requests (request TEXT PRIMARY KEY, fingerprint TEXT NOT NULL, mission TEXT UNIQUE NOT NULL, directory TEXT UNIQUE NOT NULL)",
+    );
+  }
+  open(id: string) {
+    const row = this.index
+      .prepare("SELECT directory FROM requests WHERE mission=?")
+      .get(id);
+    if (!row) throw new Error("Unknown plugin mission");
+    const store = new Store(String(row.directory));
+    if (store.read().id === id) return store;
+    store.close();
+    throw new Error("Mission directory identity changed");
+  }
+  recover() {
+    for (const row of this.index
+      .prepare("SELECT mission FROM requests")
+      .all()) {
+      let store: Store | undefined;
+      try {
+        store = this.open(String(row.mission));
+        ensureJob(store);
+      } catch (e) {
+        console.error(
+          "Unable to reopen mission " +
+            row.mission +
+            ": " +
+            (e as Error).message,
+        );
+      } finally {
+        store?.close();
+      }
+    }
+  }
+  plan(request: string, project: string, brief: string, profile: string) {
+    if (
+      !Object.hasOwn(this.config.projects, project) ||
+      !Object.hasOwn(this.config.reviewers, profile)
+    )
+      throw new Error("Unknown registered project or reviewer profile");
+    const source = this.config.projects[project],
+      reviewer = this.config.reviewers[profile];
+    brief = brief.trim();
+    const fingerprint = createHash("sha256")
+      .update(JSON.stringify([project, brief, profile]))
+      .digest("hex");
+    let store: Store | undefined;
+    this.index.exec("BEGIN IMMEDIATE");
+    try {
+      const previous = this.index
+        .prepare("SELECT mission,fingerprint FROM requests WHERE request=?")
+        .get(request);
+      if (previous) {
+        if (previous.fingerprint !== fingerprint)
+          throw new Error(
+            "This request ID already belongs to a different brief, project or reviewer",
+          );
+        store = this.open(String(previous.mission));
+      } else {
+        const selected = this.config.primary;
+        const primaryModel = selected.model || process.env.TASKGRAPH_MODEL;
+        const reviewModel =
+          reviewer.model || process.env.TASKGRAPH_SCRUTINY_MODEL;
+        const reviewUrl =
+          reviewer.url || process.env.TASKGRAPH_SCRUTINY_MODEL_URL;
+        if (!primaryModel)
+          throw new Error(
+            "Select a primary model in runner.json or TASKGRAPH_MODEL",
+          );
+        if (!reviewModel || !reviewUrl)
+          throw new Error(
+            "Configure this reviewer or set TASKGRAPH_SCRUTINY_MODEL and TASKGRAPH_SCRUTINY_MODEL_URL on the runner",
+          );
+        modelEndpoint(reviewUrl);
+        if (!process.env[reviewer.keyEnv])
+          throw new Error("The configured reviewer key is unavailable");
+        store = initialize(
+          join(this.state, randomUUID()),
+          source.repo,
+          { text: brief },
+          source.manifest,
+          {
+            project,
+            primary: { ...selected, model: primaryModel },
+            reviewer: {
+              profile,
+              model: reviewModel,
+              url: reviewUrl,
+              keyEnv: reviewer.keyEnv,
+            },
+          },
+        );
+        this.index
+          .prepare("INSERT INTO requests VALUES (?,?,?,?)")
+          .run(request, fingerprint, store.read().id, store.dir);
+        registerMission(store);
+      }
+      this.index.exec("COMMIT");
+    } catch (e) {
+      this.index.exec("ROLLBACK");
+      store?.close();
+      throw e;
+    }
+    try {
+      ensureJob(store);
+      return view(store.read());
+    } finally {
+      store.close();
+    }
+  }
+  async approve(id: string, revision: string) {
+    const store = this.open(id);
+    try {
+      const current = store.read();
+      if (current.revision !== revision)
+        throw new Error("The requested revision is stale");
+      if (current.approved !== revision) {
+        try {
+          await control(store, "approve", [revision]);
+        } catch (e) {
+          if (store.read().approved !== revision) throw e;
+        }
+      }
+      ensureJob(store);
+      return view(store.read());
+    } finally {
+      store.close();
+    }
+  }
+  status(id: string) {
+    const store = this.open(id);
+    try {
+      return view(store.read());
+    } finally {
+      store.close();
+    }
+  }
+  review(id: string, assertion?: string) {
+    const store = this.open(id);
+    try {
+      const report = missionReview(store, assertion);
+      const traces = report.traces.map((t) => ({
+        assertion: t.assertion,
+        revision: t.revision,
+        approvals: t.approvals,
+        features: t.features,
+        findings: t.findings,
+        validation: t.validation,
+        attempts: t.attempts.map((a) => ({
+          feature: a.feature,
+          session: a.session,
+          status: a.status,
+          candidate: a.candidate,
+        })),
+      }));
+      const usage = store.db
+        .prepare(
+          "SELECT json_extract(data,'$.role') AS role, json_extract(data,'$.provider') AS provider, json_extract(data,'$.model') AS model, count(*) AS calls FROM events WHERE kind='model_request' GROUP BY role,provider,model",
+        )
+        .all();
+      const images: { type: "image"; mimeType: "image/png"; data: string }[] =
+        [];
+      if (assertion) {
+        const browser = traces
+          .flatMap((t) => t.validation)
+          .filter((v) => v.role === "browser" && v.evidence);
+        for (const observation of new Set([
+          browser.findLast((v) => v.verdict === "fail"),
+          browser.at(-1),
+        ])) {
+          if (
+            !observation?.evidence?.startsWith("evidence/") ||
+            !observation.evidence.endsWith(".png")
+          )
+            continue;
+          images.push({
+            type: "image",
+            mimeType: "image/png",
+            data: readFileSync(
+              safePath(store.dir, observation.evidence),
+            ).toString("base64"),
+          });
+        }
+      }
+      return {
+        result: {
+          mission_id: id,
+          stage: report.stage,
+          commit: report.head,
+          approved: report.approved,
+          through_event: report.throughEvent,
+          model_calls: usage,
+          traces,
+        },
+        images,
+      };
+    } finally {
+      store.close();
+    }
+  }
+  close() {
+    this.index.close();
+  }
+}

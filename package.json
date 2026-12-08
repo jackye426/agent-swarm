@@ -3,11 +3,16 @@
   "version": "0.1.0",
   "private": true,
   "type": "module",
+  "bin": { "taskgraph-mcp": "./src/mcp.ts" },
   "engines": {
     "node": ">=24.0.0"
   },
   "scripts": {
     "mission": "node src/cli.ts",
+    "plugin:serve": "node src/mcp.ts",
+    "plugin:package": "node src/package-plugin.ts",
+    "test:plugin:booking": "TASKGRAPH_PLUGIN_LIVE=1 node --test tests/plugin-booking.e2e.test.ts",
+    "chatgpt": "node src/chatgpt-auth.ts",
     "typecheck": "tsc --noEmit",
     "test": "node --test tests/*.test.ts",
     "test:booking": "TASKGRAPH_LIVE=1 node --test tests/booking.e2e.test.ts",
@@ -17,6 +22,9 @@
     "replay:booking": "node tests/replay-booking.ts"
   },
   "dependencies": {
+    "@modelcontextprotocol/sdk": "1.32.2",
+    "jose": "6.3.0",
+    "openai": "7.71.0",
     "playwright-core": "1.65.2",
     "zod": "4.6.7"
   },
