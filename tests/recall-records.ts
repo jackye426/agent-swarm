@@ -22,7 +22,7 @@ try {
     (message) => message.role !== "system",
   ).length;
   const result = await worker.ask(
-    "Read only these saved artifacts. Return one important data invariant from a builder handoff, quote its exact text, and show an input and its expected output using an example found in the records.\n" +
+    "Read only these saved artifacts. Return one important data invariant from a builder handoff, quote its exact text, and show an input and its expected output using an example found in the records. The exampleInput and exampleOutput fields contain raw string values. Do not add JavaScript literal quotes, shell syntax or code fences inside these JSON strings.\n" +
       JSON.stringify(records),
     z.object({
       constraint: z.string().min(10),

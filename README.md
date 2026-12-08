@@ -80,7 +80,7 @@ For an older mission, or to restore a missing record from saved role output, run
 
 `npm run demo:records` runs a small live CLI mission, proves missing and stale handoffs block review, restores the original builder handoff and starts fresh scrutiny. A new worker process then recovers an ID constraint using only the saved artifacts. The test prints its files under the ignored `.taskgraph-runs/` directory. Configure the model endpoint as described below. [Scrutiny skill](skills/scrutiny/SKILL.md) · [Templates](templates) · [Acceptance test](tests/records.e2e.test.ts)
 
-Worker checks record their baseline, regression and implementation phases. Scrutiny distinguishes current defects from resolved history in structured fields. Set `TASKGRAPH_RECORDS_RESUME` to a printed run directory to revalidate its accepted candidate and repeat the handoff and recovery checks while retaining prior review attempts.
+Worker checks record their baseline, regression and implementation phases. Scrutiny distinguishes current defects from resolved history in structured fields. Set `TASKGRAPH_RECORDS_RESUME` to a printed run directory to continue the proof from saved state while retaining prior review attempts. A completed mission verifies its persisted gate evidence and repeats constraint recovery.
 
 ## Run the booking test
 

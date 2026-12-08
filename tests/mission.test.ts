@@ -728,6 +728,10 @@ test("an incomplete worker and coverage suggestion survive reopening and dispatc
   );
   assert.equal(outcomes, 2);
   assert.equal(retried.handoffs.length, 1);
+  assert.deepEqual(
+    retried.handoffs[0].commands.map((command) => command.phase),
+    ["baseline", "regression", "implementation"],
+  );
   const item = missionReview(reopened, "CONFIRM").traces[0];
   assert.deepEqual(
     item.attempts.map((a) => a.status),

@@ -13,7 +13,8 @@ import { join, resolve } from "node:path";
 import { test } from "node:test";
 import { git } from "../src/git.ts";
 import { Store } from "../src/store.ts";
-import type { Mission } from "../src/types.ts";
+import { currentReport, type Mission } from "../src/types.ts";
+import { requireAdvancement } from "../src/records.ts";
 
 test(
   "Markdown gates block bad handoffs, retain independent review and recover a constraint in a fresh worker",
@@ -106,13 +107,14 @@ test(
         return JSON.parse(String(failed.stdout)) as Mission;
       }
     };
-    let m;
+    let m: Mission;
     if (resume) {
       m = call("status");
       assert.equal(m.handoffs.length, 1);
-      m = call("revalidate", [
-        "Independently check the current candidate. Worker red checks precede the accepted fix. Preserve prior review attempts.",
-      ]);
+      if (m.stage !== "complete")
+        m = call("revalidate", [
+          "Independently check the current candidate. Worker red checks precede the accepted fix. Preserve prior review attempts.",
+        ]);
     } else {
       m = call("plan", [source, brief, project]);
       assert.equal(m.stage, "approval", m.blocked ?? "");
@@ -120,54 +122,78 @@ test(
       m = call("approve", [m.revision]);
       m = call("step");
     }
-    assert.equal(m.stage, "scrutiny", m.blocked ?? "");
+    assert.ok(["scrutiny", "complete"].includes(m.stage), m.blocked ?? "");
     const h = m.handoffs[0],
       record = join(home, h.record!.path);
     assert.ok(
       h.constraints?.some((c) => /zero|opaque|character|string/i.test(c)),
     );
     const original = readFileSync(record, "utf8");
-    const held = join(dir, "builder-handoff-" + randomUUID() + ".md");
-    renameSync(record, held);
-    const reviewers = () => {
+    let missing: string | null, stale: string | null;
+    if (m.stage === "complete") {
       const store = new Store(home);
       try {
-        return store
+        requireAdvancement(store, m);
+        const failures = store
           .events()
           .filter(
-            (e) => e.kind === "session_started" && e.data.role === "scrutiny",
-          ).length;
+            (e) => e.kind === "blocked" && e.data.candidate === h.candidate,
+          );
+        missing = failures.find((e) =>
+          String(e.data.reason).startsWith("Missing worker-handoff"),
+        )?.data.reason;
+        stale = failures.find((e) =>
+          String(e.data.reason).startsWith("Stale worker-handoff"),
+        )?.data.reason;
+        assert.ok(missing && stale, "missing persisted handoff gate proof");
+        console.log("RECORDED BLOCK missing handoff — " + missing);
+        console.log("RECORDED BLOCK stale handoff — " + stale);
       } finally {
         store.close();
       }
-    };
-    const initialReviewers = reviewers();
-    m = call("step", [], 2);
-    assert.match(m.blocked ?? "", /Missing worker-handoff/);
-    assert.equal(reviewers(), initialReviewers);
-    console.log("BLOCKED missing handoff — " + m.blocked);
-    const missing = m.blocked;
-    writeFileSync(record, original.replace(h.candidate, h.base));
-    call("resume");
-    m = call("step", [], 2);
-    assert.match(m.blocked ?? "", /Stale worker-handoff.*candidate/);
-    assert.equal(reviewers(), initialReviewers);
-    console.log("BLOCKED stale handoff — " + m.blocked);
-    const stale = m.blocked;
-    renameSync(record, held + ".stale");
-    renameSync(held, record);
-    call("resume");
-    m = call("step");
-    assert.equal(m.stage, "cli", m.blocked ?? "");
-    const report = m.reports.at(-1)!;
+    } else {
+      const held = join(dir, "builder-handoff-" + randomUUID() + ".md");
+      renameSync(record, held);
+      const reviewers = () => {
+        const store = new Store(home);
+        try {
+          return store
+            .events()
+            .filter(
+              (e) => e.kind === "session_started" && e.data.role === "scrutiny",
+            ).length;
+        } finally {
+          store.close();
+        }
+      };
+      const initialReviewers = reviewers();
+      m = call("step", [], 2);
+      assert.match(m.blocked ?? "", /Missing worker-handoff/);
+      assert.equal(reviewers(), initialReviewers);
+      console.log("BLOCKED missing handoff — " + m.blocked);
+      missing = m.blocked;
+      writeFileSync(record, original.replace(h.candidate, h.base));
+      call("resume");
+      m = call("step", [], 2);
+      assert.match(m.blocked ?? "", /Stale worker-handoff.*candidate/);
+      assert.equal(reviewers(), initialReviewers);
+      console.log("BLOCKED stale handoff — " + m.blocked);
+      stale = m.blocked;
+      renameSync(record, held + ".stale");
+      renameSync(held, record);
+      call("resume");
+      m = call("step");
+      assert.equal(m.stage, "cli", m.blocked ?? "");
+      m = call("step");
+      if (m.stage === "triage") m = call("step");
+      assert.equal(m.stage, "complete", m.blocked ?? "");
+    }
+    const report = currentReport(m, "scrutiny")!;
     assert.equal(report.candidate, h.candidate);
     assert.equal(report.role, "scrutiny");
     assert.ok(report.reviews?.every((r) => r.session !== h.session));
     assert.equal(readFileSync(record, "utf8"), original);
     assert.ok(existsSync(join(home, report.record!.path)));
-    m = call("step");
-    if (m.stage === "triage") m = call("step");
-    assert.equal(m.stage, "complete", m.blocked ?? "");
     const recovered = JSON.parse(
       execFileSync(
         process.execPath,
