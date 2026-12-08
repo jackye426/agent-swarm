@@ -114,6 +114,7 @@ export type CommandResult = {
   command: string[];
   exitCode: number;
   output: string;
+  phase?: "baseline" | "regression" | "implementation" | "independent";
 };
 export type RecordRef = { path: string; sha256: string };
 export const handoffSchema = z.object({
@@ -174,7 +175,7 @@ export type Report = {
     session: string;
     summary: string;
     coverageNotes: string[];
-    defects: { id: string; finding: string }[];
+    defects: { id: string; finding: string; status?: "current" | "resolved" }[];
   }[];
   record?: RecordRef;
   evidenceHashes?: Record<string, string>;

@@ -22,6 +22,7 @@ import {
   type Mission,
   type Report,
   type Result,
+  type CommandResult,
 } from "./types.ts";
 import type { Store } from "./store.ts";
 import {
@@ -144,8 +145,8 @@ export async function workFeature(
           .flatMap((r) => r.results.filter((x) => x.verdict !== "pass"))
       : [],
   };
-  const check = () => {
-    const result = isolated(work, p.check);
+  const check = (phase: CommandResult["phase"]) => {
+    const result = { ...isolated(work, p.check), phase };
     store.event("worker_check", {
       session: agent.id,
       feature: feature.id,
@@ -153,7 +154,7 @@ export async function workFeature(
     });
     return result;
   };
-  const baseline = check();
+  const baseline = check("baseline");
   if (baseline.exitCode !== 0)
     throw new Error(
       "Worker baseline check failed: " + baseline.output.slice(-600),
@@ -221,7 +222,7 @@ export async function workFeature(
     }
     writeText(work, test.path, content);
     testPath = test.path;
-    red = check();
+    red = check("regression");
     commands.push(red);
     if (red.exitCode !== 0 && red.output.includes("ERR_ASSERTION")) break;
     testPrompt =
@@ -262,7 +263,7 @@ export async function workFeature(
   for (let i = 0; i < 3; i++) {
     const result = await agent.ask(prompt, edits);
     apply(work, feature.files, result.files);
-    const checked = check();
+    const checked = check("implementation");
     commands.push(checked);
     if (!checked.exitCode) break;
     prompt =
@@ -378,7 +379,7 @@ export async function scrutinize(
         resolve(import.meta.dirname, "../skills/scrutiny/SKILL.md"),
         "utf8",
       ) +
-        "\nIndependently review the feature and cumulative change on the assigned candidate. A defect needs concrete code evidence and an affected assertion. Historical issues fixed later are resolved.",
+        "\nIndependently review the assigned candidate. Worker checks are chronological: baseline, a failing regression test BEFORE implementation, then implementation checks. A red test followed by a green implementation check describes fixed history. Mark a finding current only when it is reproducible in this candidate's code. Mark fixed history resolved. An empty defects array is appropriate for a correct candidate.",
     );
     const review = await reviewer.ask(
       JSON.stringify({
@@ -403,6 +404,7 @@ export async function scrutinize(
         workerChecks: h.commands.map((c) => ({
           command: c.command,
           exit: c.exitCode,
+          phase: c.phase ?? "historical check before the accepted commit",
         })),
         tests: h.tests,
         fixture: fixture ? files(work, [fixture.module]) : undefined,
@@ -413,7 +415,11 @@ export async function scrutinize(
         summary: z.string(),
         coverageNotes: z.array(z.string()),
         defects: z.array(
-          z.object({ id: z.string(), finding: z.string().min(1) }),
+          z.object({
+            id: z.string(),
+            finding: z.string().min(1),
+            status: z.enum(["current", "resolved"]),
+          }),
         ),
       }),
     );
@@ -421,8 +427,10 @@ export async function scrutinize(
     for (const defect of review.defects) {
       const out = outcomes.find((x) => x.id === defect.id);
       if (!out) throw new Error("Reviewer cited an unknown assertion");
-      out.verdict = "fail";
-      out.observed += ". " + defect.finding;
+      if (defect.status === "current") {
+        out.verdict = "fail";
+        out.observed += ". " + defect.finding;
+      }
     }
     for (const text of review.coverageNotes.filter((s) => s.trim()))
       notes.push({

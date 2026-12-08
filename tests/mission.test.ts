@@ -14,6 +14,7 @@ import {
 import { join, resolve } from "node:path";
 import { tmpdir } from "node:os";
 import { Agent } from "../src/agent.ts";
+import { scrutinize } from "../src/roles.ts";
 import { cliProbe } from "../src/cli-validation.ts";
 import {
   handoffFindings,
@@ -1319,4 +1320,39 @@ test("restart retains an interrupted worker's observed checks as a separate atte
   const attempts = missionReview(store).traces[0].attempts;
   assert.equal(attempts[0].status, "interrupted");
   assert.equal(attempts[0].handoff.record.path, previous.record!.path);
+});
+
+test("scrutiny keeps resolved red-test history separate from current defects", async (t) => {
+  const available = spawnSync("bwrap", [
+    "--unshare-user",
+    "--ro-bind",
+    "/",
+    "/",
+    "--",
+    "/bin/true",
+  ]);
+  if (available.status !== 0)
+    return t.skip("requires a working Bubblewrap sandbox");
+  const { store, m, home } = setup(t);
+  recordFixtures(store, m);
+  let status: "current" | "resolved" = "resolved";
+  t.mock.method(Agent.prototype, "ask", async () => ({
+    summary: "Independent current-candidate review",
+    coverageNotes: [],
+    defects: [
+      {
+        id: "CONFIRM",
+        finding:
+          "The regression test failed before the implementation passed it.",
+        status,
+      },
+    ],
+  }));
+  const resolved = await scrutinize(store, m, join(home, "work"));
+  assert.equal(resolved.results[0].verdict, "pass");
+  assert.equal(resolved.reviews![0].defects[0].status, "resolved");
+  status = "current";
+  const current = await scrutinize(store, m, join(home, "work"));
+  assert.equal(current.results[0].verdict, "fail");
+  assert.equal(current.checks![0].exitCode, 0);
 });

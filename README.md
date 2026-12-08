@@ -80,6 +80,8 @@ For an older mission, or to restore a missing record from saved role output, run
 
 `npm run demo:records` runs a small live CLI mission, proves missing and stale handoffs block review, restores the original builder handoff and starts fresh scrutiny. A new worker process then recovers an ID constraint using only the saved artifacts. The test prints its files under the ignored `.taskgraph-runs/` directory. Configure the model endpoint as described below. [Scrutiny skill](skills/scrutiny/SKILL.md) · [Templates](templates) · [Acceptance test](tests/records.e2e.test.ts)
 
+Worker checks record their baseline, regression and implementation phases. Scrutiny distinguishes current defects from resolved history in structured fields. Set `TASKGRAPH_RECORDS_RESUME` to a printed run directory to revalidate its accepted candidate and repeat the handoff and recovery checks while retaining prior review attempts.
+
 ## Run the booking test
 
 In the recorded booking mission, adding cancellation passed the unit tests and code review. Chromium confirmed that cancellation survived a reload, but found that making a new booking no longer displayed `Booking confirmed`. A corrective worker restored the message, and both validators passed the repaired commit. [Run evidence and screenshots](examples/booking/verified-run/README.md)

@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { randomUUID } from "node:crypto";
 import { execFileSync } from "node:child_process";
 import {
   existsSync,
@@ -23,69 +24,72 @@ test(
       process.env.TASKGRAPH_RECORDS_RUNS ?? join(root, ".taskgraph-runs"),
     );
     mkdirSync(runs, { recursive: true });
-    const dir = mkdtempSync(join(runs, "records-"));
+    const resume = process.env.TASKGRAPH_RECORDS_RESUME;
+    const dir = resume ? resolve(resume) : mkdtempSync(join(runs, "records-"));
     const source = join(dir, "source"),
       home = join(dir, "mission");
-    mkdirSync(join(source, "skills"), { recursive: true });
-    mkdirSync(join(source, "test"));
-    const put = (path: string, text: string) =>
-      writeFileSync(join(source, path), text);
-    put(
-      "id.mjs",
-      "export function publicId(value) { return String(Number(value)); }\n",
-    );
-    put(
-      "cli.mjs",
-      'import { publicId } from "./id.mjs"; const [arg] = process.argv.slice(2); console.log(arg === "--help" ? "print-id ID" : publicId(arg));\n',
-    );
-    put(
-      "GUIDE.md",
-      "IDs are opaque strings. Keep every character, including leading zeroes. Never parse an ID as a number or trim it. publicId(value) returns the original ID.",
-    );
-    put(
-      "skills/node.md",
-      "Run the suite, add a failing assertion for the ID behavior, implement only the assigned file and run the suite again. Record the data invariant in the handoff.",
-    );
-    put(
-      "test/starter.test.mjs",
-      'import { test } from "node:test"; import assert from "node:assert/strict"; import { publicId } from "../id.mjs"; test("ordinary ID", () => assert.equal(publicId("7"), "7"));\n',
-    );
-    git(source, "init", "-qb", "main");
-    git(source, "add", ".");
-    git(source, "commit", "-qm", "Opaque ID starter");
     const brief = join(dir, "brief.md"),
       project = join(dir, "project.json");
-    writeFileSync(
-      brief,
-      "Implement one feature in one milestone. The print-id CLI must print the supplied ID intact. Use assertion OPAQUE and evidenceCase OPAQUE. Use node-feature and edit only id.mjs. No other product behavior is requested.",
-    );
-    writeFileSync(
-      project,
-      JSON.stringify(
-        {
-          productFiles: ["id.mjs"],
-          testFiles: ["test/id.test.mjs"],
-          contextFiles: ["GUIDE.md", "test/starter.test.mjs"],
-          skills: { "node-feature": "skills/node.md" },
-          check: ["node", "--test"],
-          start: ["node", "cli.mjs"],
-          userGuide:
-            "print-id takes one string argument and prints it unchanged.",
-          cliCases: {
-            OPAQUE: {
-              args: ["0007"],
-              stdin: "",
-              exitCode: 0,
-              stdout: "0007\n",
-              records: [],
+    if (!resume) {
+      mkdirSync(join(source, "skills"), { recursive: true });
+      mkdirSync(join(source, "test"));
+      const put = (path: string, text: string) =>
+        writeFileSync(join(source, path), text);
+      put(
+        "id.mjs",
+        "export function publicId(value) { return String(Number(value)); }\n",
+      );
+      put(
+        "cli.mjs",
+        'import { publicId } from "./id.mjs"; const [arg] = process.argv.slice(2); console.log(arg === "--help" ? "print-id ID" : publicId(arg));\n',
+      );
+      put(
+        "GUIDE.md",
+        "IDs are opaque strings. Keep every character, including leading zeroes. Never parse an ID as a number or trim it. publicId(value) returns the original ID.",
+      );
+      put(
+        "skills/node.md",
+        "Run the suite, add a failing assertion for the ID behavior, implement only the assigned file and run the suite again. Record the data invariant in the handoff.",
+      );
+      put(
+        "test/starter.test.mjs",
+        'import { test } from "node:test"; import assert from "node:assert/strict"; import { publicId } from "../id.mjs"; test("ordinary ID", () => assert.equal(publicId("7"), "7"));\n',
+      );
+      git(source, "init", "-qb", "main");
+      git(source, "add", ".");
+      git(source, "commit", "-qm", "Opaque ID starter");
+      writeFileSync(
+        brief,
+        "Implement one feature in one milestone. The print-id CLI must print the supplied ID intact. Use assertion OPAQUE and evidenceCase OPAQUE. Use node-feature and edit only id.mjs. No other product behavior is requested.",
+      );
+      writeFileSync(
+        project,
+        JSON.stringify(
+          {
+            productFiles: ["id.mjs"],
+            testFiles: ["test/id.test.mjs"],
+            contextFiles: ["GUIDE.md", "test/starter.test.mjs"],
+            skills: { "node-feature": "skills/node.md" },
+            check: ["node", "--test"],
+            start: ["node", "cli.mjs"],
+            userGuide:
+              "print-id takes one string argument and prints it unchanged.",
+            cliCases: {
+              OPAQUE: {
+                args: ["0007"],
+                stdin: "",
+                exitCode: 0,
+                stdout: "0007\n",
+                records: [],
+              },
             },
+            maxCorrections: 2,
           },
-          maxCorrections: 2,
-        },
-        null,
-        2,
-      ),
-    );
+          null,
+          2,
+        ),
+      );
+    }
     const env = { ...process.env, TASKGRAPH_HOME: join(dir, "registry") };
     const call = (action: string, args: string[] = [], expected = 0) => {
       try {
@@ -102,11 +106,20 @@ test(
         return JSON.parse(String(failed.stdout)) as Mission;
       }
     };
-    let m = call("plan", [source, brief, project]);
-    assert.equal(m.stage, "approval", m.blocked ?? "");
-    assert.equal(m.contract.assertions[0].id, "OPAQUE");
-    m = call("approve", [m.revision]);
-    m = call("step");
+    let m;
+    if (resume) {
+      m = call("status");
+      assert.equal(m.handoffs.length, 1);
+      m = call("revalidate", [
+        "Independently check the current candidate. Worker red checks precede the accepted fix. Preserve prior review attempts.",
+      ]);
+    } else {
+      m = call("plan", [source, brief, project]);
+      assert.equal(m.stage, "approval", m.blocked ?? "");
+      assert.equal(m.contract.assertions[0].id, "OPAQUE");
+      m = call("approve", [m.revision]);
+      m = call("step");
+    }
     assert.equal(m.stage, "scrutiny", m.blocked ?? "");
     const h = m.handoffs[0],
       record = join(home, h.record!.path);
@@ -114,7 +127,7 @@ test(
       h.constraints?.some((c) => /zero|opaque|character|string/i.test(c)),
     );
     const original = readFileSync(record, "utf8");
-    const held = join(dir, "builder-handoff.md");
+    const held = join(dir, "builder-handoff-" + randomUUID() + ".md");
     renameSync(record, held);
     const reviewers = () => {
       const store = new Store(home);
@@ -128,19 +141,20 @@ test(
         store.close();
       }
     };
+    const initialReviewers = reviewers();
     m = call("step", [], 2);
     assert.match(m.blocked ?? "", /Missing worker-handoff/);
-    assert.equal(reviewers(), 0);
+    assert.equal(reviewers(), initialReviewers);
     console.log("BLOCKED missing handoff — " + m.blocked);
     const missing = m.blocked;
     writeFileSync(record, original.replace(h.candidate, h.base));
     call("resume");
     m = call("step", [], 2);
     assert.match(m.blocked ?? "", /Stale worker-handoff.*candidate/);
-    assert.equal(reviewers(), 0);
+    assert.equal(reviewers(), initialReviewers);
     console.log("BLOCKED stale handoff — " + m.blocked);
     const stale = m.blocked;
-    renameSync(record, join(dir, "stale-handoff.md"));
+    renameSync(record, held + ".stale");
     renameSync(held, record);
     call("resume");
     m = call("step");

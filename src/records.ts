@@ -47,6 +47,9 @@ const checkSchema = z.object({
   command: z.array(z.string()).min(1),
   exitCode: z.number().int(),
   output: z.string(),
+  phase: z
+    .enum(["baseline", "regression", "implementation", "independent"])
+    .optional(),
 });
 const digest = (text: string | Buffer) =>
   createHash("sha256").update(text).digest("hex");
@@ -60,7 +63,16 @@ const clean = <T extends { record?: RecordRef }>(value: T) => {
 };
 function commands(checks: CommandResult[]) {
   return checks.length
-    ? checks.map((c, i) => "### Check " + (i + 1) + "\n" + code(c)).join("\n")
+    ? checks
+        .map(
+          (c, i) =>
+            "### Check " +
+            (i + 1) +
+            (c.phase ? " — " + c.phase : "") +
+            "\n" +
+            code(c),
+        )
+        .join("\n")
     : "No command was completed in this attempt.";
 }
 function render(

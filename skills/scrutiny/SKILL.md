@@ -11,6 +11,8 @@ Run the project's check command independently in the sandbox. Inspect the assign
 
 A demonstrated defect needs the affected assertion, concrete input and code or command evidence. Put optional coverage ideas in coverage notes. Use the independent browser or CLI validator for the approved end-user witness.
 
+Worker checks run in chronological phases. A failing regression test before implementation is expected. A later green implementation check records the fix. Give findings a structured current or resolved disposition based on the assigned candidate. Only current defects fail the code review. A failed independent command still fails scrutiny.
+
 Write a new verification report for this review attempt using the verification template. For every due assertion record pass, fail or couldn't verify, the observation and evidence location. Include commands actually run and their exit codes. Cite the builder handoffs you reviewed. Keep their contents intact. [Verification template](../../templates/verification-report.md)
 
 The runner stores verdicts in structured reports and checks the matching Markdown record and evidence before advancing. Missing tools, incomplete coverage or an observation you cannot reproduce require couldn't verify with the specific blocker.
