@@ -63,6 +63,23 @@ An incomplete handoff records the attempted patch, checks and remaining work. It
 
 After an interruption, run `npm run mission -- run DIR` again. The runner reconciles any prepared handoff with the Git branch before dispatching the saved stage. If it stops just after accepting the milestone's last feature, its next dispatch starts scrutiny on that commit. [Recovery logic](src/mission.ts) · [SQLite store](src/store.ts)
 
+### Markdown records
+
+The repository keeps short agent guidance, the reusable scrutiny skill and three record templates. Each mission keeps its generated records beside `mission.sqlite`, outside the product checkout.
+
+| Run path | Owner and trigger |
+| --- | --- |
+| `records/contracts/REVISION.md` | The orchestrator writes the contract when it proposes a scope revision. |
+| `records/tasks/TASK/attempts/ATTEMPT/handoff.md` | The builder records changes, actual checks and constraints before handing off its attempt. |
+| `records/reviews/ROLE/ATTEMPT/verification.md` | The independent validator records each assertion's verdict and evidence after checking the candidate. |
+| `records/decisions.md` | The orchestrator records scope decisions, milestone advancement and stops with reasons and evidence. |
+
+SQLite holds the accepted commits, attempts and assertion verdicts. The runner checks each Markdown record's identities, structured payload and saved hash. Review requires the matching builder handoff. Advancement requires both current verification reports, complete assertion coverage, the required check command and intact evidence. A failure names the file, assertion or command blocking progress. Attempts retain separate paths and a review leaves the builder's file intact.
+
+For an older mission, or to restore a missing record from saved role output, run `npm run mission -- records ID --restore`. Restoration retains rejected files under `records/superseded/` and preserves the structured verdicts. Changed evidence requires fresh validation. A subsequent `resume ID` and `run ID` retries the saved stage.
+
+`npm run demo:records` runs a small live CLI mission, proves missing and stale handoffs block review, restores the original builder handoff and starts fresh scrutiny. A new worker process then recovers an ID constraint using only the saved artifacts. The test prints its files under the ignored `.taskgraph-runs/` directory. Configure the model endpoint as described below. [Scrutiny skill](skills/scrutiny/SKILL.md) · [Templates](templates) · [Acceptance test](tests/records.e2e.test.ts)
+
 ## Run the booking test
 
 In the recorded booking mission, adding cancellation passed the unit tests and code review. Chromium confirmed that cancellation survived a reload, but found that making a new booking no longer displayed `Booking confirmed`. A corrective worker restored the message, and both validators passed the repaired commit. [Run evidence and screenshots](examples/booking/verified-run/README.md)

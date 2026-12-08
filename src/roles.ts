@@ -1,7 +1,7 @@
 import { z } from "zod";
 import { randomUUID } from "node:crypto";
-import { mkdirSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { join, resolve } from "node:path";
 import { Agent } from "./agent.ts";
 import { git, readText, writeText } from "./git.ts";
 import {
@@ -24,6 +24,11 @@ import {
   type Result,
 } from "./types.ts";
 import type { Store } from "./store.ts";
+import {
+  requireReviewHandoffs,
+  savedContext,
+  writeHandoff,
+} from "./records.ts";
 
 const edit = z.object({ path: z.string(), content: z.string().min(1) });
 export class IncompleteWork extends Error {
@@ -90,6 +95,7 @@ export async function workFeature(
   feature: Feature,
   attempt: string,
 ): Promise<Handoff> {
+  const records = savedContext(store, m);
   const p = m.project;
   const fixture = featureTestFixture(feature, p);
   const observed =
@@ -125,12 +131,8 @@ export async function workFeature(
         (f.feature === feature.id || f.id === feature.findingId),
     ),
     contract: m.contract,
+    savedRecords: records,
     files: existing,
-    priorWork: m.handoffs.slice(-3).map((h) => ({
-      completed: h.completed,
-      issues: h.issues,
-      skillFeedback: h.skillFeedback,
-    })),
     findings: feature.fixFor
       ? m.reports
           .filter(
@@ -280,8 +282,8 @@ export async function workFeature(
       "Worker tests still fail: " + commands.at(-1)!.output.slice(-1000),
     );
   const summary = await agent.ask(
-    "All runner tests pass. Hand back your actual completed work, unfinished work, discovered issues and skill adherence. Empty arrays/string are appropriate for no issues or remaining work.",
-    handoffSchema,
+    "All runner tests pass. Hand back your actual completed work, unfinished work, issues and skill adherence. Write the handoff's constraints for the next worker to preserve, especially input and data invariants. Constraints remain important when implementation is complete. Empty arrays are appropriate when there are no items.",
+    handoffSchema.extend({ constraints: z.array(z.string().min(1)) }),
   );
   if (
     summary.outcome !== "success" ||
@@ -315,34 +317,51 @@ export async function workFeature(
     "-qm",
     feature.id + ": " + feature.description.slice(0, 100),
   );
-  return {
+  const candidate = git(work, "rev-parse", "HEAD");
+  return writeHandoff(store, {
     ...summary,
     mission: m.id,
     feature,
     milestone: m.milestone,
     revision: m.revision,
     base: m.head,
-    candidate: git(work, "rev-parse", "HEAD"),
+    candidate,
     session: agent.id,
     attempt,
     commands,
     tests: [testPath],
-  };
+    changedFiles: git(work, "diff", "--name-only", m.head, candidate, "--")
+      .split("\n")
+      .filter(Boolean),
+  });
 }
 export async function scrutinize(
   store: Store,
   m: Mission,
   work: string,
 ): Promise<Report> {
+  const handoffs = requireReviewHandoffs(store, m);
   const due = dueAssertions(m),
     check = isolated(work, m.project.check);
   const session = randomUUID();
   const notes: NonNullable<Report["notes"]> = [];
+  const reviews: NonNullable<Report["reviews"]> = [];
   store.event("scrutiny_check", { session, candidate: m.head, ...check });
+  const evidence = "evidence/" + session + "/check.json";
+  mkdirSync(join(store.dir, "evidence", session), { recursive: true });
+  writeFileSync(
+    join(store.dir, evidence),
+    JSON.stringify(
+      { candidate: m.head, revision: m.revision, session, ...check },
+      null,
+      2,
+    ) + "\n",
+  );
   const outcomes: Result[] = due.map((a) => ({
     id: a.id,
     verdict: check.exitCode ? "fail" : "pass",
     observed: "Independent check exited " + check.exitCode,
+    evidence,
   }));
   const cumulative = git(work, "diff", m.base, m.head, "--");
   if (cumulative.length > 48_000)
@@ -355,11 +374,27 @@ export async function scrutinize(
       store,
       m,
       "scrutiny",
-      "Independently review the feature and the cumulative change on the current candidate. A defect requires concrete code evidence that the product behaves incorrectly. Include the affected file and input. Record suggestions for additional tests in coverageNotes. An independent black-box validator exercises end-user flows. The worker suite need not duplicate that validator. Historical issues fixed later are resolved.",
+      readFileSync(
+        resolve(import.meta.dirname, "../skills/scrutiny/SKILL.md"),
+        "utf8",
+      ) +
+        "\nIndependently review the feature and cumulative change on the assigned candidate. A defect needs concrete code evidence and an affected assertion. Historical issues fixed later are resolved.",
     );
     const review = await reviewer.ask(
       JSON.stringify({
         assertions: due,
+        candidate: m.head,
+        handoffs: handoffs.map((h) => ({
+          task: h.feature.id,
+          attempt: h.attempt ?? h.session,
+          candidate: h.candidate,
+          record: h.record,
+        })),
+        savedRecords: savedContext(store, m).filter(
+          (record) =>
+            record.path.includes("/contracts/") ||
+            record.path.endsWith("/handoff.md"),
+        ),
         operatorQuestion: operatorNote(store, m, "revalidate"),
         feature: h.feature,
         changes: git(work, "diff", h.base, h.candidate),
@@ -382,6 +417,7 @@ export async function scrutinize(
         ),
       }),
     );
+    reviews.push({ feature: h.feature.id, session: reviewer.id, ...review });
     for (const defect of review.defects) {
       const out = outcomes.find((x) => x.id === defect.id);
       if (!out) throw new Error("Reviewer cited an unknown assertion");
@@ -405,6 +441,8 @@ export async function scrutinize(
   return {
     role: "scrutiny",
     notes,
+    reviews,
+    checks: [check],
     session,
     revision: m.revision,
     candidate: m.head,

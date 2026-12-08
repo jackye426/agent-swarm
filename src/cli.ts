@@ -8,7 +8,7 @@ import { exportReview, missionReview } from "./review.ts";
 import type { Mission } from "./types.ts";
 
 const usage =
-  "mission plan DIR LOCAL_REPO BRIEF.md PROJECT.json | list | watch ID [--after SEQ] [--once] | review ID [--assertion ID | --export DIR] | status/control/events ID | answer ID TEXT | approve/decline ID REVISION | step ID [VERSION] | run/pause/resume ID | revalidate ID REASON | resolve ID FINDING retry/dismiss/follow_up REASON | revise ID BRIEF.md | model ID ROLE MODEL [EFFORT]. A directory can also identify a mission.";
+  "mission plan DIR LOCAL_REPO BRIEF.md PROJECT.json | list | watch ID [--after SEQ] [--once] | review ID [--assertion ID | --export DIR] | status/control/events ID | records ID --restore | answer ID TEXT | approve/decline ID REVISION | step ID [VERSION] | run/pause/resume ID | revalidate ID REASON | resolve ID FINDING retry/dismiss/follow_up REASON | revise ID BRIEF.md | model ID ROLE MODEL [EFFORT]. A directory can also identify a mission.";
 function stateLine(m: Mission) {
   return {
     id: m.id,

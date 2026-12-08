@@ -10,6 +10,7 @@ import {
 } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { git, safePath } from "./git.ts";
+import { decisionText } from "./records.ts";
 import type { Store } from "./store.ts";
 import type {
   Contract,
@@ -47,9 +48,12 @@ function workerAttempts(events: Events, handoffs: Handoff[]) {
     )?.data.session;
     const accepted = handoffs.find((h) => h.session === session);
     const returned = activity.find((e) =>
-      ["worker_accepted", "incomplete_handoff", "worker_prepared"].includes(
-        e.kind,
-      ),
+      [
+        "worker_accepted",
+        "incomplete_handoff",
+        "worker_prepared",
+        "worker_failed",
+      ].includes(e.kind),
     );
     const handoff = accepted ?? returned?.data;
     const checks = activity.filter((e) => e.kind === "worker_check");
@@ -207,6 +211,21 @@ export function missionReview(store: Store, assertion?: string) {
         (p) =>
           !assertion || p.contract.assertions.some((a) => a.id === assertion),
       ),
+      records: {
+        contracts: revisions
+          .map((p) => "records/contracts/" + p.revision + ".md")
+          .filter((path) => existsSync(safePath(store.dir, path))),
+        handoffs: [
+          ...m.handoffs,
+          ...events
+            .filter((e) =>
+              ["incomplete_handoff", "worker_failed"].includes(e.kind),
+            )
+            .map((e) => e.data),
+        ].flatMap((h) => (h.record ? [h.record] : [])),
+        verification: m.reports.flatMap((r) => (r.record ? [r.record] : [])),
+        decisions: "records/decisions.md",
+      },
       traces,
     };
   } finally {
@@ -235,17 +254,25 @@ export function exportReview(store: Store, output: string) {
         .flatMap((t) => t.validation.map((v) => v.evidence))
         .filter((p): p is string => !!p),
     );
+    for (const ref of [
+      ...review.records.handoffs,
+      ...review.records.verification,
+    ])
+      paths.add(ref.path);
+    for (const path of review.records.contracts) paths.add(path);
     for (const trace of review.traces)
       for (const attempt of trace.attempts)
         if (attempt.handoff?.patchEvidence)
           paths.add(attempt.handoff.patchEvidence);
     for (const path of paths) {
-      if (!path.startsWith("evidence/"))
+      if (!path.startsWith("evidence/") && !path.startsWith("records/"))
         throw new Error("Unexpected evidence path");
       const destination = safePath(temp, path);
       mkdirSync(dirname(destination), { recursive: true });
       copyFileSync(safePath(store.dir, path), destination);
     }
+    mkdirSync(join(temp, "records"), { recursive: true });
+    writeFileSync(join(temp, review.records.decisions), decisionText(events));
     const snapshot = join(temp, "git-snapshot");
     git(temp, "init", "--bare", "-q", snapshot);
     git(

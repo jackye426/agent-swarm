@@ -1,0 +1,205 @@
+import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  renameSync,
+  writeFileSync,
+} from "node:fs";
+import { join, resolve } from "node:path";
+import { test } from "node:test";
+import { git } from "../src/git.ts";
+import { Store } from "../src/store.ts";
+import type { Mission } from "../src/types.ts";
+
+test(
+  "Markdown gates block bad handoffs, retain independent review and recover a constraint in a fresh worker",
+  { skip: process.env.TASKGRAPH_LIVE !== "1" },
+  () => {
+    const root = resolve(import.meta.dirname, "..");
+    const runs = resolve(
+      process.env.TASKGRAPH_RECORDS_RUNS ?? join(root, ".taskgraph-runs"),
+    );
+    mkdirSync(runs, { recursive: true });
+    const dir = mkdtempSync(join(runs, "records-"));
+    const source = join(dir, "source"),
+      home = join(dir, "mission");
+    mkdirSync(join(source, "skills"), { recursive: true });
+    mkdirSync(join(source, "test"));
+    const put = (path: string, text: string) =>
+      writeFileSync(join(source, path), text);
+    put(
+      "id.mjs",
+      "export function publicId(value) { return String(Number(value)); }\n",
+    );
+    put(
+      "cli.mjs",
+      'import { publicId } from "./id.mjs"; const [arg] = process.argv.slice(2); console.log(arg === "--help" ? "print-id ID" : publicId(arg));\n',
+    );
+    put(
+      "GUIDE.md",
+      "IDs are opaque strings. Keep every character, including leading zeroes. Never parse an ID as a number or trim it. publicId(value) returns the original ID.",
+    );
+    put(
+      "skills/node.md",
+      "Run the suite, add a failing assertion for the ID behavior, implement only the assigned file and run the suite again. Record the data invariant in the handoff.",
+    );
+    put(
+      "test/starter.test.mjs",
+      'import { test } from "node:test"; import assert from "node:assert/strict"; import { publicId } from "../id.mjs"; test("ordinary ID", () => assert.equal(publicId("7"), "7"));\n',
+    );
+    git(source, "init", "-qb", "main");
+    git(source, "add", ".");
+    git(source, "commit", "-qm", "Opaque ID starter");
+    const brief = join(dir, "brief.md"),
+      project = join(dir, "project.json");
+    writeFileSync(
+      brief,
+      "Implement one feature in one milestone. The print-id CLI must print the supplied ID intact. Use assertion OPAQUE and evidenceCase OPAQUE. Use node-feature and edit only id.mjs. No other product behavior is requested.",
+    );
+    writeFileSync(
+      project,
+      JSON.stringify(
+        {
+          productFiles: ["id.mjs"],
+          testFiles: ["test/id.test.mjs"],
+          contextFiles: ["GUIDE.md", "test/starter.test.mjs"],
+          skills: { "node-feature": "skills/node.md" },
+          check: ["node", "--test"],
+          start: ["node", "cli.mjs"],
+          userGuide:
+            "print-id takes one string argument and prints it unchanged.",
+          cliCases: {
+            OPAQUE: {
+              args: ["0007"],
+              stdin: "",
+              exitCode: 0,
+              stdout: "0007\n",
+              records: [],
+            },
+          },
+          maxCorrections: 2,
+        },
+        null,
+        2,
+      ),
+    );
+    const env = { ...process.env, TASKGRAPH_HOME: join(dir, "registry") };
+    const call = (action: string, args: string[] = [], expected = 0) => {
+      try {
+        const out = execFileSync(
+          process.execPath,
+          [join(root, "src/cli.ts"), action, home, ...args],
+          { env, encoding: "utf8", maxBuffer: 8 * 1024 * 1024 },
+        );
+        assert.equal(expected, 0);
+        return JSON.parse(out) as Mission;
+      } catch (e) {
+        const failed = e as Error & { status?: number; stdout?: string };
+        assert.equal(failed.status, expected, failed.message);
+        return JSON.parse(String(failed.stdout)) as Mission;
+      }
+    };
+    let m = call("plan", [source, brief, project]);
+    assert.equal(m.stage, "approval", m.blocked ?? "");
+    assert.equal(m.contract.assertions[0].id, "OPAQUE");
+    m = call("approve", [m.revision]);
+    m = call("step");
+    assert.equal(m.stage, "scrutiny", m.blocked ?? "");
+    const h = m.handoffs[0],
+      record = join(home, h.record!.path);
+    assert.ok(
+      h.constraints?.some((c) => /zero|opaque|character|string/i.test(c)),
+    );
+    const original = readFileSync(record, "utf8");
+    const held = join(dir, "builder-handoff.md");
+    renameSync(record, held);
+    const reviewers = () => {
+      const store = new Store(home);
+      try {
+        return store
+          .events()
+          .filter(
+            (e) => e.kind === "session_started" && e.data.role === "scrutiny",
+          ).length;
+      } finally {
+        store.close();
+      }
+    };
+    m = call("step", [], 2);
+    assert.match(m.blocked ?? "", /Missing worker-handoff/);
+    assert.equal(reviewers(), 0);
+    console.log("BLOCKED missing handoff — " + m.blocked);
+    const missing = m.blocked;
+    writeFileSync(record, original.replace(h.candidate, h.base));
+    call("resume");
+    m = call("step", [], 2);
+    assert.match(m.blocked ?? "", /Stale worker-handoff.*candidate/);
+    assert.equal(reviewers(), 0);
+    console.log("BLOCKED stale handoff — " + m.blocked);
+    const stale = m.blocked;
+    renameSync(record, join(dir, "stale-handoff.md"));
+    renameSync(held, record);
+    call("resume");
+    m = call("step");
+    assert.equal(m.stage, "cli", m.blocked ?? "");
+    const report = m.reports.at(-1)!;
+    assert.equal(report.candidate, h.candidate);
+    assert.equal(report.role, "scrutiny");
+    assert.ok(report.reviews?.every((r) => r.session !== h.session));
+    assert.equal(readFileSync(record, "utf8"), original);
+    assert.ok(existsSync(join(home, report.record!.path)));
+    m = call("step");
+    if (m.stage === "triage") m = call("step");
+    assert.equal(m.stage, "complete", m.blocked ?? "");
+    const recovered = JSON.parse(
+      execFileSync(
+        process.execPath,
+        [join(root, "tests/recall-records.ts"), home],
+        { env, encoding: "utf8", maxBuffer: 1024 * 1024 },
+      ),
+    );
+    assert.notEqual(recovered.session, h.session);
+    assert.ok(report.reviews?.every((r) => r.session !== recovered.session));
+    assert.equal(recovered.priorConversationMessages, 0);
+    assert.equal(recovered.source, h.record!.path);
+    assert.ok(original.includes(recovered.quote));
+    assert.equal(recovered.exampleInput, "0007");
+    assert.equal(recovered.exampleOutput, "0007");
+    const decisionLog = readFileSync(
+      join(home, "records/decisions.md"),
+      "utf8",
+    );
+    assert.ok(
+      decisionLog.includes("Stop work") &&
+        decisionLog.includes("Complete the mission") &&
+        decisionLog.includes(h.candidate),
+    );
+    const receipt = {
+      mission: m.id,
+      home,
+      candidate: m.head,
+      missing,
+      stale,
+      handoff: h.record,
+      verification: report.record,
+      reviewerSessions: report.reviews?.map((r) => r.session),
+      recovery: recovered,
+      records: [
+        "records/contracts/" + m.revision + ".md",
+        h.record!.path,
+        ...m.reports.map((r) => r.record!.path),
+        "records/decisions.md",
+      ],
+    };
+    writeFileSync(
+      join(dir, "result.json"),
+      JSON.stringify(receipt, null, 2) + "\n",
+    );
+    console.log("Verified commit " + m.head);
+    console.log("Recovered constraint — " + recovered.constraint);
+    console.log("Records demo files " + dir);
+  },
+);

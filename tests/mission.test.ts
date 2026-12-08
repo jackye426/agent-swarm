@@ -3,7 +3,9 @@ import { execFileSync, spawn, spawnSync } from "node:child_process";
 import { test, type TestContext } from "node:test";
 import {
   cpSync,
+  mkdirSync,
   readFileSync,
+  renameSync,
   mkdtempSync,
   rmSync,
   symlinkSync,
@@ -34,6 +36,13 @@ import {
   step,
 } from "../src/mission.ts";
 import { Store } from "../src/store.ts";
+import {
+  requireAdvancement,
+  requireReviewHandoffs,
+  requireVerification,
+  writeHandoff,
+  writeVerification,
+} from "../src/records.ts";
 import {
   currentReport,
   dueAssertions,
@@ -87,6 +96,48 @@ function setup(t: TestContext) {
   m.stage = "approval";
   store.saveProposal(m);
   return { store, source, home, m };
+}
+function recordFixtures(store: Store, m: Mission) {
+  if (!m.handoffs.length) {
+    m.handoffs.push(
+      writeHandoff(store, {
+        mission: m.id,
+        feature,
+        milestone: 0,
+        revision: m.revision,
+        session: "fixture-worker",
+        base: m.head,
+        candidate: m.head,
+        outcome: "success",
+        completed: "Structured state fixture",
+        remaining: [],
+        issues: [],
+        skillFeedback: { followed: true, deviations: [], suggestions: [] },
+        commands: [],
+        tests: [],
+      }),
+    );
+  }
+  m.reports = m.reports.map((r) => {
+    if (r.record || r.revision !== m.revision) return r;
+    const evidence = "evidence/" + r.session + "/check.json";
+    mkdirSync(join(store.dir, "evidence", r.session), { recursive: true });
+    writeFileSync(join(store.dir, evidence), JSON.stringify({ fixture: true }));
+    return writeVerification(store, m, {
+      ...r,
+      checks:
+        r.role === "scrutiny"
+          ? [
+              {
+                command: m.project.check,
+                exitCode: r.results.every((x) => x.verdict === "fail") ? 1 : 0,
+                output: "Unit fixture",
+              },
+            ]
+          : [],
+      results: r.results.map((x) => ({ ...x, evidence })),
+    });
+  });
 }
 test("approval binds the exact proposal and cannot launch from a draft or a stale digest", async (t) => {
   const { store, m } = setup(t);
@@ -212,9 +263,10 @@ test("revalidation records the operator's reason and preserves the candidate and
   assert.equal(next.stage, "scrutiny");
   assert.equal(next.head, m.head);
   assert.deepEqual(next.reports, m.reports);
-  assert.deepEqual(store.events().at(-1)?.data.args, [
-    "Verify the observation on the same commit",
-  ]);
+  assert.deepEqual(
+    store.events().findLast((e) => e.kind === "revalidate")?.data.args,
+    ["Verify the observation on the same commit"],
+  );
 });
 function prepare(m: Mission, store: Store) {
   const work = checkout(store.dir, m.head);
@@ -238,9 +290,10 @@ function prepare(m: Mission, store: Store) {
   };
   const next = structuredClone(m);
   next.head = candidate;
-  next.handoffs.push(handoff);
+  const saved = writeHandoff(store, handoff);
+  next.handoffs.push(saved);
   next.stage = "scrutiny";
-  store.prepare(next, handoff);
+  store.prepare(next, saved);
   return candidate;
 }
 for (const window of ["before Git moves", "after Git moves"]) {
@@ -713,7 +766,8 @@ test("required findings survive stale proofs and ordinary operator controls; fre
   const failed = report("browser", "fail", "missing-notice");
   m.reports = [report("scrutiny", "pass", "scrutiny-1"), failed];
   reportFindings(m, failed);
-  validateGate(m);
+  recordFixtures(store, m);
+  validateGate(m, store);
   store.persist(m, "validation", failed);
   assert.equal(m.stage, "correct");
   await assert.rejects(
@@ -728,18 +782,21 @@ test("required findings survive stale proofs and ordinary operator controls; fre
     ...report("browser", "pass", "different-revision"),
     revision: "stale",
   });
-  validateGate(m);
+  recordFixtures(store, m);
+  validateGate(m, store);
   assert.equal(m.stage, "correct");
   assert.equal(m.findings![0].decisions.length, 0);
   m.reports.push(report("browser", "pass", "browser-only-rerun"));
-  validateGate(m);
+  recordFixtures(store, m);
+  validateGate(m, store);
   assert.equal(m.stage, "scrutiny");
   assert.equal(m.findings![0].decisions.length, 0);
   m.reports.push(
     report("scrutiny", "pass", "scrutiny-2"),
     report("browser", "pass", "observed-notice"),
   );
-  validateGate(m);
+  recordFixtures(store, m);
+  validateGate(m, store);
   assert.equal(m.stage, "complete");
   assert.equal(m.findings![0].decisions[0].action, "verified");
   assert.deepEqual(m.findings![0].decisions[0].validationSessions, [
@@ -870,7 +927,8 @@ test("covered review suggestions cite both passing sessions without dispatching 
     session: "review-2",
     notes: scrutiny.notes!.map((n) => ({ ...n, session: "reviewer-2" })),
   });
-  validateGate(m);
+  recordFixtures(store, m);
+  validateGate(m, store);
   assert.equal(m.stage, "triage");
   store.persist(m, "validation", browser);
   const complete = await step(store, m.version);
@@ -999,7 +1057,7 @@ test(
       store.events(cursor).map((e) => e.seq),
     );
     assert.deepEqual(
-      seen.map((e) => e.kind),
+      seen.filter((e) => e.kind !== "orchestrator_decision").map((e) => e.kind),
       ["watch_fixture_ready", "approve", "fixture_completed"],
     );
   },
@@ -1051,4 +1109,214 @@ test("the CLI witness checks the process result and reads fresh JSON after exit"
   assert.equal(empty.pass, false);
   assert.equal(empty.actual.records[0].error, "file missing");
   assert.equal(run("nonzero").pass, false);
+});
+
+test("review refuses missing, malformed and stale handoffs and explicit restoration preserves the rejected file", async (t) => {
+  const { store, m, home } = setup(t);
+  m.approved = m.revision;
+  recordFixtures(store, m);
+  const h = m.handoffs[0],
+    file = join(home, h.record!.path);
+  const original = readFileSync(file, "utf8");
+  const held = join(home, "held-handoff.md");
+  renameSync(file, held);
+  assert.throws(
+    () => requireReviewHandoffs(store, m),
+    /Missing worker-handoff/,
+  );
+  writeFileSync(file, "All tests passed. Ready for review.");
+  assert.throws(
+    () => requireReviewHandoffs(store, m),
+    /Malformed worker-handoff/,
+  );
+  writeFileSync(
+    file,
+    original.replace(h.candidate, "0".repeat(h.candidate.length)),
+  );
+  assert.throws(
+    () => requireReviewHandoffs(store, m),
+    /Stale worker-handoff.*candidate/,
+  );
+  m.stage = "scrutiny";
+  store.persist(m, "fixture");
+  const blocked = await step(store);
+  assert.match(blocked.blocked ?? "", /Stale worker-handoff/);
+  assert.ok(
+    !store
+      .events()
+      .some((e) => e.kind === "session_started" && e.data.role === "scrutiny"),
+  );
+  await control(store, "records", ["--restore"]);
+  assert.equal(readFileSync(file, "utf8"), original);
+  assert.ok(
+    readFileSync(join(home, "records/decisions.md"), "utf8").includes(
+      "Stale worker-handoff",
+    ),
+  );
+  assert.equal(readFileSync(held, "utf8"), original);
+});
+test("advancement requires current, complete verification and the independent evidence files", (t) => {
+  const { store, m, home } = setup(t);
+  m.stage = "scrutiny";
+  m.reports = ["scrutiny", "browser"].map((role) => ({
+    role: role as Report["role"],
+    session: "verify-" + role,
+    revision: m.revision,
+    candidate: m.head,
+    milestone: 0,
+    results: [
+      {
+        id: "CONFIRM",
+        verdict: "pass",
+        observed: "Unit fixture independent result",
+      },
+    ],
+  }));
+  recordFixtures(store, m);
+  requireAdvancement(store, m);
+  const r = m.reports[0],
+    file = join(home, r.record!.path);
+  const original = readFileSync(file, "utf8");
+  renameSync(file, join(home, "retained-review.md"));
+  assert.throws(
+    () => requireAdvancement(store, m),
+    /Missing verification-report/,
+  );
+  writeFileSync(
+    file,
+    original.replace(r.candidate, "0".repeat(r.candidate.length)),
+  );
+  assert.throws(
+    () => requireAdvancement(store, m),
+    /Stale verification-report.*candidate/,
+  );
+  writeFileSync(file, original);
+  assert.throws(
+    () =>
+      requireVerification(store, m, {
+        ...r,
+        candidate: "0".repeat(r.candidate.length),
+      }),
+    /Stale scrutiny structured/,
+  );
+  assert.throws(
+    () => requireVerification(store, m, { ...r, results: [] }),
+    /Incomplete assertion coverage/,
+  );
+  writeFileSync(join(home, r.results[0].evidence!), '{"changed":true}');
+  assert.throws(() => requireAdvancement(store, m), /Changed evidence/);
+  assert.equal(m.stage, "scrutiny");
+});
+test("passing prose and a missing required command cannot override structured verification", (t) => {
+  const { store, m, home } = setup(t);
+  recordFixtures(store, m);
+  const evidence = "evidence/passing-prose.json";
+  mkdirSync(join(home, "evidence"), { recursive: true });
+  writeFileSync(join(home, evidence), '{"exitCode":1}');
+  const bad: Report = writeVerification(store, m, {
+    role: "scrutiny",
+    session: "review-no-command",
+    revision: m.revision,
+    candidate: m.head,
+    milestone: 0,
+    checks: [],
+    results: [
+      {
+        id: "CONFIRM",
+        verdict: "pass",
+        observed: "All checks passed.",
+        evidence,
+      },
+    ],
+  });
+  assert.throws(
+    () => requireVerification(store, m, bad),
+    /did not run the required command/,
+  );
+  const failed: Report = writeVerification(store, m, {
+    ...bad,
+    record: undefined,
+    session: "review-failed-command",
+    checks: [
+      { command: m.project.check, exitCode: 1, output: "failing assertion" },
+    ],
+  });
+  assert.throws(
+    () => requireVerification(store, m, failed),
+    /required command failed/,
+  );
+  const unknown: Report = writeVerification(store, m, {
+    ...bad,
+    record: undefined,
+    session: "review-cannot-verify",
+    results: [
+      {
+        id: "CONFIRM",
+        verdict: "inconclusive",
+        observed: "The executable is unavailable.",
+        evidence,
+      },
+    ],
+  });
+  requireVerification(store, m, unknown);
+  m.reports = [unknown];
+  assert.throws(() => requireAdvancement(store, m), /CONFIRM inconclusive/);
+});
+test("a prepared handoff must remain readable before recovery moves Git", (t) => {
+  const { store, m, home } = setup(t);
+  const next = prepare(m, store);
+  const h = store.prepared()!.handoffs.at(-1)!;
+  renameSync(join(home, h.record!.path), join(home, "missing-at-recovery.md"));
+  assert.throws(() => recoverPrepared(store), /Missing worker-handoff/);
+  assert.equal(
+    git(join(home, "repo.git"), "rev-parse", "refs/heads/" + m.branch),
+    m.head,
+  );
+  assert.notEqual(next, m.head);
+  assert.ok(store.prepared());
+});
+
+test("restart retains an interrupted worker's observed checks as a separate attempt", async (t) => {
+  const { store, m, home } = setup(t);
+  await control(store, "approve", [m.revision]);
+  const dispatch = {
+    id: "interrupted-attempt",
+    stage: "worker",
+    feature: feature.id,
+    revision: m.revision,
+    candidate: m.head,
+  };
+  store.event("dispatch_started", dispatch);
+  store.event("session_started", {
+    role: "worker",
+    session: "interrupted-worker",
+    candidate: m.head,
+    revision: m.revision,
+  });
+  store.event("worker_check", {
+    session: "interrupted-worker",
+    feature: feature.id,
+    command: m.project.check,
+    exitCode: 0,
+    output: "Earlier baseline output",
+  });
+  t.mock.method(Agent.prototype, "ask", async () => {
+    throw new Error("Stop the new worker in this fixture");
+  });
+  const state = await step(store);
+  assert.ok(state.blocked);
+  const previous = store
+    .events()
+    .find((e) => e.kind === "worker_failed" && e.data.attempt === dispatch.id)!
+    .data as Handoff;
+  assert.equal(previous.commands[0].output, "Earlier baseline output");
+  assert.ok(
+    readFileSync(join(home, previous.record!.path), "utf8").includes(
+      "interrupted worker",
+    ),
+  );
+  assert.equal(state.head, m.head);
+  const attempts = missionReview(store).traces[0].attempts;
+  assert.equal(attempts[0].status, "interrupted");
+  assert.equal(attempts[0].handoff.record.path, previous.record!.path);
 });

@@ -312,6 +312,12 @@ test(
     for (const r of state.reports.filter((r) => r.role === "browser")) {
       for (const x of r.results) {
         assert.ok(x.evidence && existsSync(join(home, x.evidence)));
+        if (x.verdict === "inconclusive") {
+          assert.ok(
+            JSON.parse(readFileSync(join(home, x.evidence), "utf8")).reason,
+          );
+          continue;
+        }
         assert.equal(
           readFileSync(join(home, x.evidence)).subarray(1, 4).toString(),
           "PNG",

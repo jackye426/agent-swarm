@@ -77,6 +77,14 @@ Use a disposable local booking app, fictional data, a real orchestrator and codi
 
 Run in an isolated, credential-free application workspace with only explicitly scoped model access outside it. No default-branch writes, auto-merge, deployment, or old-data deletion in this pass. Keep the legacy branch usable as a reference until the new runtime passes and the user approves switching over.
 
+## Markdown records in the local runner
+
+Keep reusable repository guidance in a short `AGENTS.md`, a scrutiny `SKILL.md` and templates for the contract, handoff and verification report. Each mission stores its generated Markdown under `records/` beside its SQLite database. Contract revisions, worker attempts and review attempts have separate predictable paths. Routine run output stays outside Git. [Repository guidance](../AGENTS.md) · [Scrutiny skill](../skills/scrutiny/SKILL.md) · [Templates](../templates)
+
+The orchestrator owns contract revisions and the decision log. The builder records its own attempt before review. A fresh reviewer writes a separate report on the candidate it independently checked. Structured state owns status, commits and assertion verdicts. The runner checks record identities, content hashes, coverage, actual commands and evidence before review or advancement. Scope changes, milestone advances and stops produce durable decisions with reasons and evidence. The decision log is rebuilt from those events after a restart. [Record handling](../src/records.ts) · [Lifecycle gates](../src/mission.ts)
+
+The records acceptance run withholds a handoff and supplies a stale copy before attaching the original. Review must stay blocked until the valid file is present. Fresh scrutiny checks that commit and records its results. A new worker process receives only saved records and must recover an important constraint with an exact supporting quote and a correct example. The run prints its records and test output in the ignored run workspace. [Acceptance run](../tests/records.e2e.test.ts)
+
 ## Product parity beyond the booking run
 
 The rewrite now records a disposition for unfinished work, worker suggestions and scrutiny coverage notes. A retry starts from the accepted commit and preserves the attempted patch. A failed required assertion stays open across restarts and revalidation until both validators pass on the current revision and commit. The restart test reopens a partial attempt that also reported an advisory, redelivers the dispatch and checks that only one retry ran. [Decision handling](../src/findings.ts) · [Restart and approval tests](../tests/mission.test.ts)

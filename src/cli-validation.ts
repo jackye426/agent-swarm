@@ -6,6 +6,7 @@ import { isolated } from "./sandbox.ts";
 import {
   dueAssertions,
   type CliCase,
+  type CommandResult,
   type Mission,
   type Report,
 } from "./types.ts";
@@ -45,6 +46,7 @@ export function cliProbe(work: string, start: string[], test: CliCase) {
 export function validateCli(store: Store, m: Mission, work: string): Report {
   const session = randomUUID();
   const dir = join(store.dir, "evidence", session);
+  const checks: CommandResult[] = [];
   mkdirSync(dir, { recursive: true });
   const results = dueAssertions(m).map((a) => {
     const test = m.project.cliCases?.[a.evidenceCase ?? ""];
@@ -55,6 +57,11 @@ export function validateCli(store: Store, m: Mission, work: string): Report {
     let verdict: "pass" | "fail" | "inconclusive";
     try {
       const run = cliProbe(work, m.project.start, test);
+      checks.push({
+        command: [...m.project.start, ...test.args],
+        exitCode: run.actual.exitCode,
+        output: run.actual.stdout + run.actual.stderr,
+      });
       actual = run.actual;
       verdict = run.pass ? "pass" : "fail";
     } catch (e) {
@@ -82,6 +89,7 @@ export function validateCli(store: Store, m: Mission, work: string): Report {
   });
   return {
     role: "cli",
+    checks,
     session,
     revision: m.revision,
     candidate: m.head,

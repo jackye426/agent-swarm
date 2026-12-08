@@ -28,6 +28,18 @@ import {
 import { Store } from "./store.ts";
 import { observeFixture } from "./node-test.ts";
 import {
+  handoffPath,
+  requireContract,
+  requireHandoff,
+  requireReviewHandoffs,
+  requireVerification,
+  restoreRecords,
+  syncDecisions,
+  unverifiedReport,
+  writeHandoff,
+  writeVerification,
+} from "./records.ts";
+import {
   assertionSchema,
   cliAssertionSchema,
   contractSchema,
@@ -43,6 +55,7 @@ import {
   validateResults,
   type Feature,
   type Mission,
+  type Handoff,
   type Role,
 } from "./types.ts";
 
@@ -287,6 +300,19 @@ export function recoverPrepared(store: Store) {
     bare = join(store.dir, "repo.git"),
     ref = "refs/heads/" + previous.branch;
   const observed = git(bare, "rev-parse", ref);
+  const handoff = next.handoffs.at(-1);
+  if (!handoff)
+    throw new Error("Prepared candidate is missing its worker handoff");
+  if (
+    handoff.candidate !== next.head ||
+    handoff.mission !== next.id ||
+    handoff.revision !== next.revision
+  )
+    throw new Error(
+      "Prepared worker handoff does not match its mission, revision and candidate " +
+        next.head,
+    );
+  requireHandoff(store, handoff);
   if (observed === previous.head)
     git(bare, "update-ref", ref, next.head, previous.head);
   else if (observed !== next.head)
@@ -307,6 +333,76 @@ function pending(m: Mission) {
   );
   return currentFeatures(m).filter((f) => !done.has(f.id));
 }
+function preserveInterruptedWorker(
+  store: Store,
+  m: Mission,
+  dispatch: {
+    id: string;
+    stage: string;
+    feature?: string;
+    candidate: string;
+    revision: string;
+  },
+) {
+  if (
+    dispatch.stage !== "worker" ||
+    m.handoffs.some((h) => h.attempt === dispatch.id)
+  )
+    return;
+  const events = store.events();
+  const start = events.findLastIndex(
+    (e) => e.kind === "dispatch_started" && e.data.id === dispatch.id,
+  );
+  const activity = events.slice(start);
+  const worker = activity.find(
+    (e) => e.kind === "session_started" && e.data.role === "worker",
+  );
+  const feature = [
+    ...m.milestones.flatMap((s) => s.features),
+    ...m.corrections,
+  ].find((f) => f.id === dispatch.feature);
+  if (!worker || !feature) return;
+  const path = handoffPath({
+    feature,
+    attempt: dispatch.id,
+    session: worker.data.session,
+  });
+  if (existsSync(safePath(store.dir, path))) {
+    store.event("worker_attempt_abandoned", {
+      ...dispatch,
+      record: path,
+      reason:
+        "The attempt already has a saved handoff. Its candidate was not prepared or accepted.",
+    });
+    return;
+  }
+  const handoff = writeHandoff(store, {
+    mission: m.id,
+    feature,
+    milestone: m.milestone,
+    revision: dispatch.revision,
+    base: dispatch.candidate,
+    candidate: dispatch.candidate,
+    session: worker.data.session,
+    attempt: dispatch.id,
+    outcome: "failure",
+    completed:
+      "The runner recovered an interrupted worker attempt. This record preserves the observed commands. The worker did not return a final summary.",
+    remaining: ["Re-run the assigned task from the accepted commit."],
+    constraints: [],
+    issues: [],
+    skillFeedback: { followed: false, deviations: [], suggestions: [] },
+    commands: activity
+      .filter((e) => e.kind === "worker_check")
+      .map((e) => ({
+        command: e.data.command,
+        exitCode: e.data.exitCode,
+        output: e.data.output,
+      })),
+    tests: [],
+  });
+  store.persist(m, "worker_failed", handoff);
+}
 async function runWorker(store: Store, m: Mission, attempt: string) {
   const feature = pending(m)[0];
   if (!feature) throw new Error("No eligible feature");
@@ -322,7 +418,48 @@ async function runWorker(store: Store, m: Mission, attempt: string) {
   try {
     handoff = await workFeature(store, m, work, feature, attempt);
   } catch (error) {
-    if (!(error instanceof IncompleteWork)) throw error;
+    if (!(error instanceof IncompleteWork)) {
+      const activity = store
+        .events()
+        .slice(
+          store
+            .events()
+            .findLastIndex(
+              (e) => e.kind === "dispatch_started" && e.data.id === attempt,
+            ),
+        );
+      const session = activity.find(
+        (e) => e.kind === "session_started" && e.data.role === "worker",
+      )?.data.session;
+      if (session) {
+        const failed: Handoff = writeHandoff(store, {
+          mission: m.id,
+          feature,
+          milestone: m.milestone,
+          revision: m.revision,
+          base: m.head,
+          candidate: m.head,
+          session,
+          attempt,
+          outcome: "failure",
+          completed: "The worker stopped before completing this task.",
+          remaining: [String(error)],
+          constraints: [],
+          issues: [],
+          skillFeedback: { followed: false, deviations: [], suggestions: [] },
+          commands: activity
+            .filter((e) => e.kind === "worker_check")
+            .map((e) => ({
+              command: e.data.command,
+              exitCode: e.data.exitCode,
+              output: e.data.output,
+            })),
+          tests: [],
+        });
+        store.persist(m, "worker_failed", failed);
+      }
+      throw error;
+    }
     const attempted = [...feature.files, ...error.handoff.tests].filter((p) =>
       existsSync(safePath(work, p)),
     );
@@ -344,6 +481,7 @@ async function runWorker(store: Store, m: Mission, attempt: string) {
         error.handoff.patchEvidence = path;
       }
     }
+    error.handoff = writeHandoff(store, error.handoff);
     handoffFindings(m, error.handoff, false);
     m.stage = "triage";
     m.triageReturn = "worker";
@@ -441,7 +579,19 @@ async function correct(store: Store, m: Mission) {
 }
 export async function step(store: Store, expectedVersion?: number) {
   return store.exclusive(async () => {
-    recoverPrepared(store);
+    syncDecisions(store);
+    try {
+      recoverPrepared(store);
+    } catch (e) {
+      const blocked = store.read();
+      blocked.blocked = e instanceof Error ? e.message : String(e);
+      store.persist(blocked, "blocked", {
+        stage: blocked.stage,
+        candidate: blocked.head,
+        reason: blocked.blocked,
+      });
+      return blocked;
+    }
     const m = store.read();
     if (expectedVersion !== undefined && expectedVersion !== m.version)
       return m;
@@ -464,8 +614,11 @@ export async function step(store: Store, expectedVersion?: number) {
         "SELECT kind,data FROM events WHERE kind IN ('dispatch_started','dispatch_finished','dispatch_interrupted') ORDER BY seq DESC LIMIT 1",
       )
       .get();
-    if (previous?.kind === "dispatch_started")
-      store.event("dispatch_interrupted", JSON.parse(String(previous.data)));
+    if (previous?.kind === "dispatch_started") {
+      const interrupted = JSON.parse(String(previous.data));
+      preserveInterruptedWorker(store, m, interrupted);
+      store.event("dispatch_interrupted", interrupted);
+    }
     const dispatch = {
       id: randomUUID(),
       stage: m.stage,
@@ -489,6 +642,7 @@ export async function step(store: Store, expectedVersion?: number) {
         proposalDigest(m) !== m.revision
       )
         throw new Error("An approved proposal revision is required");
+      requireContract(store, m);
       if (
         git(
           join(store.dir, "repo.git"),
@@ -503,21 +657,48 @@ export async function step(store: Store, expectedVersion?: number) {
       else {
         const role = m.stage,
           work = checkout(store.dir, m.head);
-        const report =
-          role === "scrutiny"
-            ? await scrutinize(store, m, work)
-            : role === "cli"
-              ? validateCli(store, m, work)
-              : await userTest(store, m, work);
+        requireReviewHandoffs(store, m);
+        if (role !== "scrutiny") {
+          const scrutiny = currentReport(m, "scrutiny");
+          if (!scrutiny)
+            throw new Error("Missing scrutiny report for " + m.head);
+          requireVerification(store, m, scrutiny);
+        }
+        let reviewed;
+        try {
+          reviewed =
+            role === "scrutiny"
+              ? await scrutinize(store, m, work)
+              : role === "cli"
+                ? validateCli(store, m, work)
+                : await userTest(store, m, work);
+        } catch (e) {
+          reviewed = unverifiedReport(
+            store,
+            m,
+            role,
+            dispatch.id,
+            e instanceof Error ? e.message : String(e),
+          );
+        }
+        const report = writeVerification(store, m, {
+          ...reviewed,
+          attempt: dispatch.id,
+        });
         const ids = dueAssertions(m).map((a) => a.id);
         validateResults(ids, report.results);
+        requireVerification(store, m, report);
         m.reports.push(report);
         reportFindings(m, report);
         if (report.results.some((r) => r.verdict === "inconclusive"))
           m.blocked =
-            "Validation was inconclusive. Inspect the assertion observations and resume after resolving the blocker.";
+            "Validation couldn't verify " +
+            report.results
+              .filter((r) => r.verdict === "inconclusive")
+              .map((r) => r.id + " — " + r.observed)
+              .join("\n");
         else if (role === "scrutiny") m.stage = validationRole(m);
-        else validateGate(m);
+        else validateGate(m, store);
         store.persist(m, "validation", report);
       }
       return store.read();
@@ -559,8 +740,9 @@ export async function control(store: Store, action: string, args: string[]) {
     }
   }
   return store.exclusive(async () => {
-    recoverPrepared(store);
+    if (action !== "records") recoverPrepared(store);
     const m = store.read();
+    syncDecisions(store);
     if (action === "approve") {
       if (
         m.stage !== "approval" ||
@@ -569,6 +751,7 @@ export async function control(store: Store, action: string, args: string[]) {
         proposalDigest(m) !== m.revision
       )
         throw new Error("Specify the exact pending proposal revision");
+      requireContract(store, m);
       m.approved = m.revision;
       approveScope(m);
       m.stage = "worker";
@@ -629,6 +812,12 @@ export async function control(store: Store, action: string, args: string[]) {
       )
         throw new Error("Specify role, model and optional reasoning effort");
       m.models[role as Role] = { model, effort };
+    } else if (
+      action === "records" &&
+      args[0] === "--restore" &&
+      args.length === 1
+    ) {
+      restoreRecords(store, m);
     } else throw new Error("Unknown operator action " + action);
     store.persist(m, action, {
       candidate: m.head,

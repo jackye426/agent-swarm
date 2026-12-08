@@ -115,10 +115,12 @@ export type CommandResult = {
   exitCode: number;
   output: string;
 };
+export type RecordRef = { path: string; sha256: string };
 export const handoffSchema = z.object({
   outcome: z.enum(["success", "partial", "failure"]),
   completed: text,
   remaining: z.array(z.string()),
+  constraints: z.array(text).optional(),
   issues: z.array(
     z.object({
       severity: z.enum(["blocking", "non_blocking", "suggestion"]),
@@ -143,6 +145,8 @@ export type Handoff = z.infer<typeof handoffSchema> & {
   candidate: string;
   commands: CommandResult[];
   tests: string[];
+  changedFiles?: string[];
+  record?: RecordRef;
 };
 export type Result = {
   id: string;
@@ -163,6 +167,17 @@ export type Report = {
     session: string;
     text: string;
   }[];
+  attempt?: string;
+  checks?: CommandResult[];
+  reviews?: {
+    feature: string;
+    session: string;
+    summary: string;
+    coverageNotes: string[];
+    defects: { id: string; finding: string }[];
+  }[];
+  record?: RecordRef;
+  evidenceHashes?: Record<string, string>;
 };
 export type Finding = {
   id: string;

@@ -1,6 +1,7 @@
 import { z } from "zod";
 import { Agent } from "./agent.ts";
 import type { Store } from "./store.ts";
+import { requireAdvancement, requireVerification } from "./records.ts";
 import {
   currentReport,
   dueAssertions,
@@ -198,7 +199,7 @@ export function approveScope(m: Mission) {
       );
   }
 }
-export function validateGate(m: Mission) {
+export function validateGate(m: Mission, store: Store) {
   const ids = dueAssertions(m).map((a) => a.id);
   const reports = [
     currentReport(m, "scrutiny"),
@@ -210,6 +211,7 @@ export function validateGate(m: Mission) {
         "Missing independent validation for this candidate and revision",
       );
     validateResults(ids, r.results);
+    requireVerification(store, m, r);
   }
   for (const f of m.findings ?? []) {
     if (f.revision !== m.revision || f.decisions.at(-1)?.action === "verified")
@@ -271,8 +273,10 @@ export function validateGate(m: Mission) {
     m.stage = "triage";
     m.triageReturn = "validated";
   } else if (m.milestone + 1 === m.milestones.length) {
+    requireAdvancement(store, m);
     m.stage = "complete";
   } else {
+    requireAdvancement(store, m);
     m.milestone++;
     m.stage = "worker";
   }
@@ -448,7 +452,7 @@ export async function triage(store: Store, m: Mission) {
       )
     )
       m.stage = "worker";
-    else validateGate(m);
+    else validateGate(m, store);
   }
   store.persist(
     m,

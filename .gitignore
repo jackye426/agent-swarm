@@ -6,3 +6,4 @@ dist/
 *.env.local
 .taskgraph_impl_plan.txt
 .taskgraph-seed-scan.json
+.taskgraph-runs/

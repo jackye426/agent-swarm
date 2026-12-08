@@ -13,6 +13,7 @@
     "test:booking": "TASKGRAPH_LIVE=1 node --test tests/booking.e2e.test.ts",
     "test:booking:unattended": "TASKGRAPH_LIVE=1 TASKGRAPH_BOOKING_UNATTENDED=1 node --test tests/booking.e2e.test.ts",
     "test:importer:unattended": "TASKGRAPH_LIVE=1 node --test tests/importer.e2e.test.ts",
+    "demo:records": "TASKGRAPH_LIVE=1 node --test tests/records.e2e.test.ts",
     "replay:importer": "node tests/replay-importer.ts",
     "replay:booking": "node tests/replay-booking.ts"
   },

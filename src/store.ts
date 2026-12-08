@@ -1,7 +1,13 @@
 import { DatabaseSync } from "node:sqlite";
 import { join } from "node:path";
 import { existsSync } from "node:fs";
-import type { Mission } from "./types.ts";
+import type { Handoff, Mission } from "./types.ts";
+import {
+  lifecycleDecision,
+  requireHandoff,
+  syncDecisions,
+  writeContract,
+} from "./records.ts";
 
 export class Store {
   db: DatabaseSync;
@@ -58,13 +64,26 @@ export class Store {
       .run(new Date().toISOString(), kind, JSON.stringify(data));
   }
   persist(m: Mission, kind: string, data: unknown = {}) {
+    const previous = this.db.prepare("SELECT body FROM state WHERE id=1").get();
     m.version++;
     this.transaction(() => {
       this.db
         .prepare("INSERT OR REPLACE INTO state(id, body) VALUES (1, ?)")
         .run(JSON.stringify(m));
       this.event(kind, data);
+      const seq = Number(
+        this.db.prepare("SELECT max(seq) AS seq FROM events").get()!.seq,
+      );
+      const decision = lifecycleDecision(
+        previous ? JSON.parse(String(previous.body)) : undefined,
+        m,
+        kind,
+        data,
+        seq,
+      );
+      if (decision) this.event("orchestrator_decision", decision);
     });
+    syncDecisions(this);
   }
   events(after = 0) {
     return this.db
@@ -78,6 +97,7 @@ export class Store {
       }));
   }
   saveProposal(m: Mission) {
+    writeContract(this, m);
     this.db.prepare("INSERT OR IGNORE INTO revisions VALUES (?, ?)").run(
       m.revision,
       JSON.stringify({
@@ -90,7 +110,17 @@ export class Store {
     );
     this.persist(m, "proposal", { revision: m.revision });
   }
-  prepare(m: Mission, handoff: unknown) {
+  prepare(m: Mission, handoff: Handoff) {
+    if (
+      handoff.candidate !== m.head ||
+      handoff.revision !== m.revision ||
+      handoff.mission !== m.id ||
+      m.handoffs.at(-1)?.session !== handoff.session
+    )
+      throw new Error(
+        "Worker handoff does not match the candidate being prepared.",
+      );
+    requireHandoff(this, handoff);
     this.transaction(() => {
       this.db
         .prepare("INSERT INTO prepared VALUES (1, ?)")
