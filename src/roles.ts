@@ -26,7 +26,16 @@ import {
 } from "./types.ts";
 import type { Store } from "./store.ts";
 
-const edit = z.object({ path: z.string(), content: z.string().min(1) });
+const edit = z.union([
+  z.object({ path: z.string(), content: z.string().min(1) }),
+  z.object({
+    path: z.string(),
+    from: z.enum(["current", "accepted"]),
+    replacements: z.array(
+      z.object({ before: z.string().min(1), after: z.string() }),
+    ),
+  }),
+]);
 export class IncompleteWork extends Error {
   handoff: Handoff;
   constructor(handoff: Handoff) {
@@ -36,7 +45,7 @@ export class IncompleteWork extends Error {
 }
 const edits = z.object({
   expectedBehavior: z.string().min(1),
-  files: z.array(edit).min(1).max(6),
+  files: z.array(edit).max(6),
 });
 const actions = z.object({
   id: z.string(),
@@ -76,13 +85,34 @@ function apply(
   work: string,
   allowed: string[],
   changes: z.infer<typeof edit>[],
+  accepted: Record<string, string>,
 ) {
   if (
     changes.some((x) => !allowed.includes(x.path)) ||
     new Set(changes.map((x) => x.path)).size !== changes.length
   )
     throw new Error("Agent proposed an edit outside its approved file list");
-  for (const change of changes) writeText(work, change.path, change.content);
+  const resolved = changes.map((change) => {
+    if ("content" in change) return change;
+    let content =
+      change.from === "accepted"
+        ? accepted[change.path]
+        : readText(work, change.path, true);
+    for (const { before, after } of change.replacements) {
+      const pos = content.indexOf(before);
+      if (pos === -1 || pos !== content.lastIndexOf(before))
+        throw new Error(
+          "Replacement needs a unique exact match in " +
+            change.path +
+            ": " +
+            before.slice(0, 180),
+        );
+      content =
+        content.slice(0, pos) + after + content.slice(pos + before.length);
+    }
+    return { path: change.path, content };
+  });
+  for (const change of resolved) writeText(work, change.path, change.content);
 }
 export async function workFeature(
   store: Store,
@@ -123,6 +153,7 @@ export async function workFeature(
     throw new Error(
       "Worker baseline check failed: " + baseline.output.slice(-600),
     );
+  const accepted = files(work, feature.files);
   const retry = restoreRetry(store, m, work, feature);
   const existing = files(work, [
     ...readableModules,
@@ -287,20 +318,31 @@ export async function workFeature(
     ...(fixture ? [fixture.module] : []),
   ]);
   let prompt =
-    "Implement the smallest change that passes both the new assertion and all earlier tests. In expectedBehavior, summarize what happens on the existing and new example inputs. Preserve input-dependent values and existing behavior outside the failing case. Return complete changed product files. " +
+    "Implement the smallest change that passes the new assertions, prior tests and feature requirements. For existing files use exact, unique before/after replacements to preserve unrelated code. Use from=accepted to discard an unfinished attempt's unrelated edits before making scoped replacements. New files may use complete content. If the restored implementation and added tests fully resolve all findings, return an empty files array. " +
     (examples
       ? "Use executedExamples as the source of truth for each call's arguments and expected result. Trace those exact values through your proposed code. "
       : "") +
     JSON.stringify({
       executedExamples: examples,
-      acceptedSource: files(work, feature.files),
+      acceptedSource: accepted,
+      current: retry ? files(work, feature.files) : undefined,
+      remaining: retry?.remaining,
       tests: checks,
       failingCheck: red.output.slice(-1300),
     });
   if (retry) commands.push(check());
-  for (let i = 0; i < 3 && commands.at(-1)!.exitCode !== 0; i++) {
+  for (let i = 0; i < 3; i++) {
     const result = await agent.ask(prompt, edits);
-    apply(work, feature.files, result.files);
+    if (!result.files.length && !commands.at(-1)!.exitCode) break;
+    try {
+      apply(work, feature.files, result.files, accepted);
+    } catch (e) {
+      if (i === 2) incomplete(String(e));
+      prompt =
+        "Correct the edit using exact, unique text from the source. " +
+        String(e);
+      continue;
+    }
     const checked = check();
     commands.push(checked);
     if (!checked.exitCode) break;

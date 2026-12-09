@@ -658,6 +658,12 @@ test("an incomplete worker and coverage suggestion survive reopening and dispatc
       };
     }
     if (prompt.includes("Implement the smallest")) {
+      if (outcomes)
+        return {
+          expectedBehavior:
+            "The restored implementation satisfies the added test.",
+          files: [],
+        };
       implementationCalls++;
       return {
         expectedBehavior: "Record the guest and return the confirmation.",
