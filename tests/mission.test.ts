@@ -35,10 +35,33 @@ import { checkout, git, safePath } from "../src/git.ts";
 import {
   appendNodeTest,
   placeNodeTests,
+  repairTestSetup,
   fixtureTestSchema,
   nodeTestSchema,
   testFromFixture,
 } from "../src/node-test.ts";
+test("retry fixture repairs preserve accepted tests and saved assertions", () => {
+  const original = "test('accepted', () => {});\n";
+  const added = appendNodeTest(original, {
+    path: "test.mjs",
+    title: "adapter",
+    imports: [],
+    setup: [{ name: "adapter", expression: "'stub'" }],
+    assertions: [
+      { actualExpression: "adapter", expectedExpression: "'connected'" },
+    ],
+  });
+  assert.match(
+    repairTestSetup(original, added, "'stub'", "'connected'"),
+    /const adapter = \('connected'\)/,
+  );
+  assert.throws(() =>
+    repairTestSetup(original, added, "'accepted'", "'other'"),
+  );
+  assert.throws(() =>
+    repairTestSetup(original, added, "'connected'", "'stub'"),
+  );
+});
 test("retry coverage spills to an approved file without overwriting saved tests", () => {
   const existing = { "test/prior.mjs": "x".repeat(31999), "extra/new.mjs": "" };
   const proposal = {

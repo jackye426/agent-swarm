@@ -7,6 +7,7 @@ import { git, readText, safePath, writeText } from "./git.ts";
 import { checkRetryBase, restoreRetry } from "./retry.ts";
 import {
   placeNodeTests,
+  repairTestSetup,
   fixtureTestSchema,
   nodeTestSchema,
   observeFixture,
@@ -154,6 +155,7 @@ export async function workFeature(
       "Worker baseline check failed: " + baseline.output.slice(-600),
     );
   const accepted = files(work, feature.files);
+  const acceptedTests = files(work, p.testFiles);
   const retry = restoreRetry(store, m, work, feature);
   const existing = files(work, [
     ...readableModules,
@@ -233,6 +235,11 @@ export async function workFeature(
         ? unusedTestFiles
         : p.testFiles;
   const schema = nodeTestSchema(writableTests, readableModules, !!p.cliCases);
+  const mayRepairSetup = !!(
+    p.cliCases &&
+    retry?.tests.length &&
+    retry.commands.at(-1)?.exitCode
+  );
   const testInstructions = fixture
     ? "The approved fixture in " +
       fixture.module +
@@ -249,10 +256,14 @@ export async function workFeature(
       ? "Continue the restored implementation. Append distinct cases for each remaining finding, including compatibility checks, using the actual adapter signatures in files. Keep earlier tests. The runner verifies the expanded suite against the original base and the restored implementation. "
       : "") +
     testInstructions +
+    (mayRepairSetup
+      ? " A saved worker test is failing. Use setupEdits only to repair demonstrably incorrect fixture wiring in the saved attempt. Preserve assertions, expected values, accepted tests and product behavior. Return no additional cases if existing cases fully exercise the requested behavior."
+      : "") +
     "\n" +
     JSON.stringify(data);
   for (let i = 0; i < 3; i++) {
     let tests;
+    const amended = new Map<string, string>();
     if (fixture) {
       const proposal = await agent.ask(
         testPrompt,
@@ -260,6 +271,38 @@ export async function workFeature(
       );
       expected = proposal.expected;
       tests = [testFromFixture(fixture, proposal)];
+    } else if (mayRepairSetup) {
+      const batch = await agent.ask(
+        testPrompt,
+        z.object({
+          cases: z.array(schema).max(12),
+          setupEdits: z
+            .array(
+              z.object({
+                path: z.enum([...testPaths]),
+                before: z.string().min(1),
+                after: z.string(),
+              }),
+            )
+            .max(6),
+        }),
+      );
+      try {
+        for (const change of batch.setupEdits)
+          amended.set(
+            change.path,
+            repairTestSetup(
+              acceptedTests[change.path],
+              amended.get(change.path) ?? existing[change.path],
+              change.before,
+              change.after,
+            ),
+          );
+      } catch (e) {
+        testPrompt = "Correct the fixture edit. " + String(e);
+        continue;
+      }
+      tests = batch.cases;
     } else if (p.cliCases) {
       const batch = await agent.ask(
         testPrompt,
@@ -269,7 +312,7 @@ export async function workFeature(
     } else {
       tests = [await agent.ask(testPrompt, schema)];
     }
-    const path = tests[0].path;
+    const path = tests[0]?.path ?? retry!.tests[0];
     if ((testPath && testPath !== path) || tests.some((t) => t.path !== path)) {
       testPrompt =
         "Use one test path for all cases: " +
@@ -280,7 +323,12 @@ export async function workFeature(
     }
     let outputs;
     try {
-      outputs = placeNodeTests(existing, tests, unusedTestFiles);
+      const additions = placeNodeTests(
+        { ...existing, ...Object.fromEntries(amended) },
+        tests,
+        unusedTestFiles,
+      );
+      outputs = new Map([...amended, ...additions]);
     } catch (e) {
       if (!(e instanceof SyntaxError || e instanceof RangeError)) throw e;
       testPrompt =

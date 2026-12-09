@@ -166,3 +166,40 @@ export function placeNodeTests(
   }
   return edits;
 }
+
+// Only setup belonging to a saved, unaccepted test can be amended on retry.
+export function repairTestSetup(
+  accepted: string,
+  saved: string,
+  before: string,
+  after: string,
+) {
+  const prefix = accepted.trimEnd();
+  if (!saved.startsWith(prefix))
+    throw new RangeError("Saved tests do not extend the accepted suite");
+  const appended = saved.slice(prefix.length);
+  const pos = appended.indexOf(before);
+  const setups = [
+    ...appended.matchAll(
+      /^  test\([^\n]*async \(\) => \{\n([\s\S]*?)^    assert\.deepStrictEqual\(/gm,
+    ),
+  ];
+  if (
+    !before ||
+    pos < 0 ||
+    pos !== appended.lastIndexOf(before) ||
+    !setups.some((m) => {
+      const end = m.index! + m[0].length - "    assert.deepStrictEqual(".length;
+      return pos >= end - m[1].length && pos + before.length <= end;
+    })
+  )
+    throw new RangeError(
+      "Retry fixture edits require a unique match inside newly added test setup",
+    );
+  return (
+    prefix +
+    appended.slice(0, pos) +
+    after +
+    appended.slice(pos + before.length)
+  );
+}
