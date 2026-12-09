@@ -13,6 +13,17 @@ import { join, resolve } from "node:path";
 import { tmpdir } from "node:os";
 import { Agent } from "../src/agent.ts";
 import { restoreRetry } from "../src/retry.ts";
+import { reviewSections } from "../src/roles.ts";
+
+test("review sections preserve every file, hunk and oversized line", () => {
+  const one = "diff --git a/a b/a\n+alpha\n";
+  const two = "diff --git a/b b/b\n+" + "x".repeat(110) + "\n";
+  const parts = reviewSections(one + two, 40);
+  assert.equal(parts[0].source, one);
+  assert.equal(parts.map((p) => p.source).join(""), one + two);
+  assert.ok(parts.every((p) => p.source.length <= 40));
+  assert.ok(parts.slice(1).every((p) => p.file === "a/b b/b"));
+});
 import { cliProbe } from "../src/cli-validation.ts";
 import {
   handoffFindings,

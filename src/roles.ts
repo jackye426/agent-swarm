@@ -371,6 +371,31 @@ export async function workFeature(
     tests: [...testPaths],
   };
 }
+// Prefer complete files, then complete lines. Never drop an oversized hunk or line.
+export function reviewSections(diff: string, limit = 48_000) {
+  const sections: { source: string; file: string }[] = [];
+  let start = 0;
+  let file = "";
+  do {
+    let end = Math.min(start + limit, diff.length);
+    if (end < diff.length) {
+      const boundary = diff.lastIndexOf("\ndiff --git ", end - 1);
+      const newline =
+        boundary >= start ? boundary : diff.lastIndexOf("\n", end - 1);
+      if (newline >= start) end = newline + 1;
+    }
+    const source = diff.slice(start, end);
+    const headers = [...source.matchAll(/^diff --git ([^\n]+)/gm)];
+    sections.push({
+      source,
+      file: source.startsWith("diff --git ") ? headers[0]?.[1] || file : file,
+    });
+    file = headers.at(-1)?.[1] || file;
+    start = end;
+  } while (start < diff.length);
+  return sections;
+}
+
 export async function scrutinize(
   store: Store,
   m: Mission,
@@ -387,62 +412,86 @@ export async function scrutinize(
     observed: "Independent check exited " + check.exitCode,
   }));
   const cumulative = git(work, "diff", m.base, m.head, "--");
-  if (cumulative.length > 48_000)
-    throw new Error("Cumulative diff exceeds the local reviewer context limit");
+  const sections = reviewSections(cumulative);
   for (const h of m.handoffs.filter(
     (h) => h.revision === m.revision && h.milestone === m.milestone,
   )) {
     const fixture = featureTestFixture(h.feature, m.project);
-    const reviewer = new Agent(
-      store,
-      m,
-      "scrutiny",
-      "Independently review the feature and the cumulative change on the current candidate. A defect requires concrete code evidence that the product behaves incorrectly. Include the affected file and input. Record suggestions for additional tests in coverageNotes. An independent black-box validator exercises end-user flows. The worker suite need not duplicate that validator. Historical issues fixed later are resolved.",
-    );
-    const review = await reviewer.ask(
-      JSON.stringify({
-        assertions: due,
-        operatorQuestion: operatorNote(store, m, "revalidate"),
-        feature: h.feature,
-        changes: git(work, "diff", h.base, h.candidate),
-        cumulative,
-        workerSummary: h.completed,
-        workerChecks: h.commands.map((c) => ({
-          command: c.command,
-          exit: c.exitCode,
-        })),
-        tests: h.tests,
-        fixture: fixture ? files(work, [fixture.module]) : undefined,
-        skillFeedback: h.skillFeedback,
-        checks: check.output.slice(-2500),
-      }),
-      z.object({
-        summary: z.string(),
-        coverageNotes: z.array(z.string()),
-        defects: z.array(
-          z.object({ id: z.string(), finding: z.string().min(1) }),
-        ),
-      }),
-    );
-    for (const defect of review.defects) {
-      const out = outcomes.find((x) => x.id === defect.id);
-      if (!out) throw new Error("Reviewer cited an unknown assertion");
-      out.verdict = "fail";
-      out.observed += ". " + defect.finding;
-    }
-    for (const text of review.coverageNotes.filter((s) => s.trim()))
-      notes.push({
+    const changes = git(work, "diff", h.base, h.candidate);
+    for (const [index, part] of sections.entries()) {
+      const reviewer = new Agent(
+        store,
+        m,
+        "scrutiny",
+        "Independently review the feature and the cumulative change on the current candidate. A defect requires concrete code evidence that the product behaves incorrectly. Include the affected file and input. Record suggestions for additional tests in coverageNotes. An independent black-box validator exercises end-user flows. The worker suite need not duplicate that validator. Historical issues fixed later are resolved.",
+      );
+      const review = await reviewer.ask(
+        JSON.stringify({
+          assertions: due,
+          operatorQuestion: operatorNote(store, m, "revalidate"),
+          feature: h.feature,
+          changes:
+            sections.length === 1 && changes.length <= 48_000
+              ? changes
+              : undefined,
+          cumulative: part.source,
+          scope:
+            sections.length > 1
+              ? {
+                  part: index + 1,
+                  total: sections.length,
+                  firstFile: part.file,
+                  changedFiles: git(
+                    work,
+                    "diff",
+                    "--name-only",
+                    m.base,
+                    m.head,
+                  ),
+                  instructions:
+                    "Each section receives independent scrutiny. Only report defects evidenced in this section. Other sections contain the remaining implementation and tests.",
+                }
+              : undefined,
+          workerSummary: h.completed,
+          workerChecks: h.commands.map((c) => ({
+            command: c.command,
+            exit: c.exitCode,
+          })),
+          tests: h.tests,
+          fixture: fixture ? files(work, [fixture.module]) : undefined,
+          skillFeedback: h.skillFeedback,
+          checks: check.output.slice(-2500),
+        }),
+        z.object({
+          summary: z.string(),
+          coverageNotes: z.array(z.string()),
+          defects: z.array(
+            z.object({ id: z.string(), finding: z.string().min(1) }),
+          ),
+        }),
+      );
+      for (const defect of review.defects) {
+        const out = outcomes.find((x) => x.id === defect.id);
+        if (!out) throw new Error("Reviewer cited an unknown assertion");
+        out.verdict = "fail";
+        out.observed += ". " + defect.finding;
+      }
+      for (const text of review.coverageNotes.filter((s) => s.trim()))
+        notes.push({
+          feature: h.feature.id,
+          assertions: h.feature.fulfills,
+          session: reviewer.id,
+          text,
+        });
+      store.event("feature_review", {
+        session,
+        reviewer: reviewer.id,
         feature: h.feature.id,
-        assertions: h.feature.fulfills,
-        session: reviewer.id,
-        text,
+        part: index + 1,
+        total: sections.length,
+        ...review,
       });
-    store.event("feature_review", {
-      session,
-      reviewer: reviewer.id,
-      feature: h.feature.id,
-      ...review,
-    });
+    }
   }
   return {
     role: "scrutiny",
