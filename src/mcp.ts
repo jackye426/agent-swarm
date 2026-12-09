@@ -109,7 +109,7 @@ export function missionServer(runner: PluginRunner) {
     "submit_plan",
     {
       description:
-        "Submit the contract and milestones you authored for an open mission. The runner checks the plan against the project scope and returns the exact revision to present for human approval.",
+        "Submit the contract and milestones for an open mission. The runner checks the scope and runs the worker baseline on the pinned commit before returning a revision for approval. A failed baseline returns the command, commit and failure output.",
       annotations: write,
       inputSchema: { mission_id: id, version, ...clientPlanSchema.shape },
     },

@@ -12,7 +12,7 @@ import { Agent } from "./agent.ts";
 import { z } from "zod";
 import { checkout, git, gitRaw, makeRepo, readText, safePath } from "./git.ts";
 import { IncompleteWork, scrutinize, userTest, workFeature } from "./roles.ts";
-import { browserProbe, isolated } from "./sandbox.ts";
+import { browserProbe, isolated, runProjectCheck } from "./sandbox.ts";
 import { validateCli } from "./cli-validation.ts";
 import {
   approveScope,
@@ -176,8 +176,37 @@ export function proposalDigest(m: Mission) {
     )
     .digest("hex");
 }
-function preflight(store: Store, m: Mission) {
-  const work = checkout(store.dir, m.head);
+function checkApprovalBaseline(store: Store, m: Mission, work: string) {
+  const command = m.project.check;
+  let exitCode: number | null = null;
+  let output: string;
+  try {
+    ({ exitCode, output } = runProjectCheck(work, m.project));
+  } catch (error) {
+    output = error instanceof Error ? error.message : String(error);
+  }
+  const evidence = { candidate: m.head, command, exitCode, output };
+  if (exitCode === 0) {
+    store.event("approval_baseline_passed", evidence);
+    return;
+  }
+
+  const status = exitCode === null ? "could not finish" : `exit ${exitCode}`;
+  const reason = [
+    `Worker baseline failed on ${m.head} (${status})`,
+    `Command: ${JSON.stringify(command)}`,
+    output.trim() || "(no output)",
+  ].join("\n");
+  m.stage = "draft";
+  m.revision = "";
+  delete m.baselineRevision;
+  m.milestones = [];
+  m.blocked = reason;
+  store.persist(m, "approval_baseline_failed", evidence);
+  throw new Error(reason);
+}
+
+function preflight(store: Store, m: Mission, work: string) {
   const preview = m.project.cliCases
     ? isolated(work, [
         ...m.project.start,
@@ -191,16 +220,19 @@ function preflight(store: Store, m: Mission) {
     command: m.project.start,
     observation: "page" in preview ? preview.page : preview.output,
   });
-  return work;
 }
 export function savePlan(store: Store, m: Mission, milestones: Milestone[]) {
   if (m.client && !m.routing)
     throw new Error("Pin the worker and reviewer routes before approval");
   validatePlan(m.contract, milestones, m.project);
-  if (m.client) preflight(store, m);
+  const work = checkout(store.dir, m.head);
+  checkApprovalBaseline(store, m, work);
+  if (m.client) preflight(store, m, work);
   m.milestones = milestones;
   m.stage = "approval";
+  m.blocked = null;
   m.revision = proposalDigest(m);
+  m.baselineRevision = m.revision;
   store.saveProposal(m);
 }
 export function repositoryInventory(repo: string, m: Mission) {
@@ -263,7 +295,8 @@ async function draft(store: Store, m: Mission) {
     );
     store.persist(m, "contract_drafted", m.contract);
   }
-  const work = preflight(store, m);
+  const work = checkout(store.dir, m.head);
+  preflight(store, m, work);
   const context = Object.fromEntries(
     m.project.contextFiles.map((p) => [p, readText(work, p)]),
   );
@@ -684,6 +717,11 @@ export async function control(store: Store, action: string, args: string[]) {
         proposalDigest(m) !== m.revision
       )
         throw new Error("Specify the exact pending proposal revision");
+      // Pending proposals saved by older runners have no baseline receipt.
+      if (m.baselineRevision !== m.revision) {
+        checkApprovalBaseline(store, m, checkout(store.dir, m.head));
+        m.baselineRevision = m.revision;
+      }
       m.approved = m.revision;
       approveScope(m);
       m.stage = "worker";

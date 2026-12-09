@@ -228,6 +228,7 @@ export interface Mission {
   branch: string;
   base: string;
   proposalBase?: string;
+  baselineRevision?: string;
   head: string;
   version: number;
   brief: string;

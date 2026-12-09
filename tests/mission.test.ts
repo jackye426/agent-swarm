@@ -81,8 +81,10 @@ import {
   initialize,
   proposalDigest,
   recoverPrepared,
+  savePlan,
   step,
 } from "../src/mission.ts";
+import { submitPlan } from "../src/client-orchestration.ts";
 import { Store } from "../src/store.ts";
 import {
   currentReport,
@@ -138,6 +140,77 @@ function setup(t: TestContext) {
   store.saveProposal(m);
   return { store, source, home, m };
 }
+for (const mode of ["chat-led", "unattended"]) {
+  test(`${mode} plan requires the exact worker check on the pinned commit`, async (t) => {
+    const { store, m, home, source } = setup(t);
+    const oldRevision = m.revision;
+    const milestones = m.milestones;
+    const futureTest = "test/future starter.test.mjs";
+    // Both the source branch and the last disposable checkout contain it.
+    // The pinned commit does not.
+    writeFileSync(join(source, futureTest), "");
+    git(source, "add", futureTest);
+    git(source, "commit", "-qm", "Add future test after the mission pin");
+    writeFileSync(join(home, "work", futureTest), "");
+    m.project.check = ["node", "--test", futureTest];
+    m.project.cliCases = {
+      CONFIRM: { args: [], stdin: "", stdout: "", exitCode: 0, records: [] },
+    };
+    m.project.start = ["node"];
+    m.project.cliPreflightArgs = ["--version"];
+    const contract = { assertions: [{ ...assertion, evidenceCase: "CONFIRM" }] };
+    m.contract = contract;
+    if (mode === "chat-led") {
+      m.client = { project: "booking", reviewerProfile: "independent" };
+      m.routing = {
+        project: "booking",
+        primary: { provider: "chatgpt-plan", model: "fixture" },
+        reviewer: {
+          profile: "independent",
+          model: "fixture",
+          url: "https://example.invalid",
+          keyEnv: "FIXTURE",
+        },
+      };
+    }
+    const propose = () =>
+      mode === "chat-led"
+        ? submitPlan(store, m, { contract, milestones })
+        : savePlan(store, m, milestones);
+    assert.throws(propose, /Worker baseline failed/);
+    const failed = store.read();
+    assert.equal(failed.stage, "draft");
+    assert.equal(failed.revision, "");
+    assert.ok(failed.blocked?.includes(m.head));
+    assert.ok(failed.blocked?.includes(JSON.stringify(m.project.check)));
+    assert.match(failed.blocked!, /exit 1/);
+    assert.match(failed.blocked!, /Could not find.*future starter\.test\.mjs/);
+    await assert.rejects(control(store, "approve", [oldRevision]), /exact pending/);
+
+    m.project.check = ["node", "--test", "test/starter.test.mjs"];
+    propose();
+    const ready = store.read();
+    assert.equal(ready.blocked, null);
+    assert.equal(ready.stage, "approval");
+    assert.equal(ready.baselineRevision, ready.revision);
+    await control(store, "approve", [ready.revision]);
+    const passes = store.events().filter((e) => e.kind === "approval_baseline_passed");
+    assert.equal(passes.length, 1);
+    assert.deepEqual(passes[0].data.command, m.project.check);
+    assert.equal(passes[0].data.candidate, m.head);
+  });
+}
+
+test("a pending proposal from an older runner checks the baseline before approval", async (t) => {
+  const { store, m } = setup(t);
+  m.project.check = ["node", "-e", "console.error('missing fixture'); process.exit(7)"];
+  m.revision = proposalDigest(m);
+  store.saveProposal(m);
+  await assert.rejects(control(store, "approve", [m.revision]), /exit 7[\s\S]*missing fixture/);
+  assert.equal(store.read().approved, null);
+  assert.equal(store.read().stage, "draft");
+});
+
 test("approval binds the exact proposal and cannot launch from a draft or a stale digest", async (t) => {
   const { store, m } = setup(t);
   assert.equal((await step(store)).stage, "approval");
@@ -1136,7 +1209,7 @@ test(
     );
     assert.deepEqual(
       seen.map((e) => e.kind),
-      ["watch_fixture_ready", "approve", "fixture_completed"],
+      ["watch_fixture_ready", "approval_baseline_passed", "approve", "fixture_completed"],
     );
   },
 );

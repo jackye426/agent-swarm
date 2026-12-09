@@ -2,7 +2,11 @@ import { spawnSync } from "node:child_process";
 import { existsSync, realpathSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import { createRequire } from "node:module";
-import type { CommandResult } from "./types.ts";
+import type { CommandResult, Project } from "./types.ts";
+
+export function runProjectCheck(work: string, project: Project): CommandResult {
+  return isolated(work, project.check);
+}
 
 export function isolated(
   work: string,

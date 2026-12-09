@@ -13,7 +13,7 @@ import {
   observeFixture,
   testFromFixture,
 } from "./node-test.ts";
-import { browserProbe, isolated } from "./sandbox.ts";
+import { browserProbe, runProjectCheck } from "./sandbox.ts";
 import {
   dueAssertions,
   featureTestFixture,
@@ -141,7 +141,7 @@ export async function workFeature(
     ]),
   ];
   const check = (dir = work) => {
-    const result = isolated(dir, p.check);
+    const result = runProjectCheck(dir, p);
     store.event("worker_check", {
       session: agent.id,
       feature: feature.id,
@@ -502,7 +502,7 @@ export async function scrutinize(
   work: string,
 ): Promise<Report> {
   const due = dueAssertions(m),
-    check = isolated(work, m.project.check);
+    check = runProjectCheck(work, m.project);
   const session = randomUUID();
   const notes: NonNullable<Report["notes"]> = [];
   store.event("scrutiny_check", { session, candidate: m.head, ...check });
