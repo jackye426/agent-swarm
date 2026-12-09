@@ -373,6 +373,24 @@ test("native test scaffolding binds the declared exports and keeps earlier tests
     }),
   );
   const first = appendNodeTest("", schema.parse(input));
+  const cliInput = {
+    ...input,
+    imports: [],
+    setup: [
+      {
+        name: "output",
+        expression:
+          "(await import('node:child_process')).execFileSync(process.execPath, ['--version'], {encoding:'utf8'}).trim()",
+      },
+    ],
+    assertions: [
+      { actualExpression: "output", expectedExpression: "process.version" },
+    ],
+  };
+  assert.throws(() => schema.parse(cliInput));
+  const cliTest = nodeTestSchema([path], [], true).parse(cliInput);
+  writeFileSync(join(work, path), appendNodeTest("", cliTest));
+  execFileSync(process.execPath, ["--test", path], { cwd: work });
   assert.throws(
     () =>
       appendNodeTest(

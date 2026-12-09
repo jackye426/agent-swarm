@@ -181,12 +181,15 @@ export async function workFeature(
   let expected: Record<string, string | number | boolean> = {};
   const unusedTestFiles = p.testFiles.filter((path) => !existing[path]);
   const writableTests = unusedTestFiles.length ? unusedTestFiles : p.testFiles;
-  const schema = nodeTestSchema(writableTests, readableModules);
+  const schema = nodeTestSchema(writableTests, readableModules, !!p.cliCases);
   const testInstructions = fixture
     ? "The approved fixture in " +
       fixture.module +
       " prepares fresh data and exercises the real product. Give the expected value of each observed field for a correct implementation. Choose the test title and path. The runner will execute the fixture and assert your expectations."
-    : "Choose real named exports. Use previously implemented exports to prepare valid inputs when the project provides them. Supply JavaScript expressions for setup variables, the actual value and the expected value. Each setup expression becomes a const initializer. Use native objects and arrays for records. For example, create items with [], then call add(items, 2). String literal expressions need JavaScript quotes, for example \"'saved'\". The runner emits Node imports and native strict assertions.";
+    : p.cliCases
+      ? "Exercise the real command from the repository root using (await import('node:child_process')).spawnSync, with fixture input, an isolated temporary directory and UTF-8 output. For this CLI test use imports: [] and assert actual exit status, stdout or output records. Adapt /app paths to the working checkout. Command and approved cases: " +
+        JSON.stringify({ start: p.start, cases: p.cliCases })
+      : "Choose real named exports. Use previously implemented exports to prepare valid inputs when the project provides them. Supply JavaScript expressions for setup variables, the actual value and the expected value. Each setup expression becomes a const initializer. Use native objects and arrays for records. For example, create items with [], then call add(items, 2). String literal expressions need JavaScript quotes, for example \"'saved'\". The runner emits Node imports and native strict assertions.";
   let testPrompt =
     "Design ONE focused failing regression test for your assignment. " +
     testInstructions +

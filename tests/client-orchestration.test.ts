@@ -153,7 +153,10 @@ test("a chat can inspect a fresh mission before any model route or credential is
     "client",
   );
   assert.equal(draft.stage, "draft");
-  await assert.rejects(runner.scope(draft.mission_id, draft.version, manifest), /per-mission scope/);
+  await assert.rejects(
+    runner.scope(draft.mission_id, draft.version, manifest),
+    /per-mission scope/,
+  );
   assert.equal(draft.reviewer_profile, "independent");
   assert.equal(draft.primary_model, undefined);
   assert.ok(draft.inventory?.includes("storage.mjs"));

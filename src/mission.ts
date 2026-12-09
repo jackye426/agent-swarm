@@ -151,7 +151,7 @@ export function initialize(
       reports: [],
       models: {},
       routing,
-      client: client && !config ? {...client, perMissionScope: true} : client,
+      client: client && !config ? { ...client, perMissionScope: true } : client,
     };
     store.persist(m, "created", { head, branch });
     return store;

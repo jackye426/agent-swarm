@@ -7,7 +7,11 @@ import type { TestFixture } from "./types.ts";
 const binding = z.string().regex(/^[A-Za-z_$][A-Za-z0-9_$]*$/);
 const expression = z.string().min(1);
 
-export function nodeTestSchema(paths: string[], modules: string[]) {
+export function nodeTestSchema(
+  paths: string[],
+  modules: string[],
+  cli = false,
+) {
   return z.object({
     path: z.enum(paths),
     title: z.string().min(1),
@@ -15,7 +19,7 @@ export function nodeTestSchema(paths: string[], modules: string[]) {
       .array(
         z.object({ module: z.enum(modules), names: z.array(binding).min(1) }),
       )
-      .min(1),
+      .min(cli ? 0 : 1),
     setup: z.array(z.object({ name: binding, expression })),
     assertions: z
       .array(

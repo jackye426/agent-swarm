@@ -247,7 +247,11 @@ export interface Mission {
   triageReturn?: "worker" | "validated";
   models: Partial<Record<Role, { model: string; effort?: string }>>;
   routing?: MissionRouting;
-  client?: { project: string; reviewerProfile: string; perMissionScope?: boolean };
+  client?: {
+    project: string;
+    reviewerProfile: string;
+    perMissionScope?: boolean;
+  };
   assignment?: Assignment;
   firstValidator?: Report["role"];
 }
