@@ -225,11 +225,13 @@ export async function workFeature(
   const initialTestFiles = new Set(
     p.testFiles.filter((path) => existsSync(safePath(work, path))),
   );
-  const writableTests = testPaths.size
-    ? [...testPaths]
-    : unusedTestFiles.length
-      ? unusedTestFiles
-      : p.testFiles;
+  const writableTests = p.cliCases
+    ? p.testFiles
+    : testPaths.size
+      ? [...testPaths]
+      : unusedTestFiles.length
+        ? unusedTestFiles
+        : p.testFiles;
   const schema = nodeTestSchema(writableTests, readableModules, !!p.cliCases);
   const testInstructions = fixture
     ? "The approved fixture in " +
@@ -241,7 +243,7 @@ export async function workFeature(
       : "Choose real named exports. Use previously implemented exports to prepare valid inputs when the project provides them. Supply JavaScript expressions for setup variables, the actual value and the expected value. Each setup expression becomes a const initializer. Use native objects and arrays for records. For example, create items with [], then call add(items, 2). String literal expressions need JavaScript quotes, for example \"'saved'\". The runner emits Node imports and native strict assertions.";
   let testPrompt =
     (p.cliCases && !fixture
-      ? "Design focused offline regression cases for the assigned feature and each verification step, all in one appropriate test file. "
+      ? "Design focused offline regression cases for the assigned feature and each verification step. Append them to its most relevant approved test file. Prefer existing feature suites for repairs and unused feature-specific paths for new workflows. "
       : "Design ONE focused failing regression test for your assignment. ") +
     (retry
       ? "Continue the restored implementation. Append distinct cases for each remaining finding, including compatibility checks, using the actual adapter signatures in files. Keep earlier tests. The runner verifies the expanded suite against the original base and the restored implementation. "
