@@ -87,17 +87,19 @@ export function safePath(work: string, path: string) {
   }
   return target;
 }
+export const scopedFileLimit = 32_000;
 export function readText(work: string, path: string, optional = false) {
   const file = safePath(work, path);
   if (optional && !existsSync(file)) return "";
-  if (lstatSync(file).size > 32_000)
+  if (lstatSync(file).size > scopedFileLimit)
     throw new Error("Scoped file exceeds 32 KB: " + path);
   return readFileSync(file, "utf8");
 }
 export function writeText(work: string, path: string, content: string) {
   const file = safePath(work, path);
-  if (Buffer.byteLength(content) > 32_000)
+  const normalized = content.endsWith("\n") ? content : content + "\n";
+  if (Buffer.byteLength(normalized) > scopedFileLimit)
     throw new Error("Edit exceeds 32 KB: " + path);
   mkdirSync(dirname(file), { recursive: true });
-  writeFileSync(file, content.endsWith("\n") ? content : content + "\n");
+  writeFileSync(file, normalized);
 }

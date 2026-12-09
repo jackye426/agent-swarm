@@ -34,10 +34,25 @@ import { exportReview, missionReview } from "../src/review.ts";
 import { checkout, git, safePath } from "../src/git.ts";
 import {
   appendNodeTest,
+  placeNodeTests,
   fixtureTestSchema,
   nodeTestSchema,
   testFromFixture,
 } from "../src/node-test.ts";
+test("retry coverage spills to an approved file without overwriting saved tests", () => {
+  const existing = { "test/prior.mjs": "x".repeat(31999), "extra/new.mjs": "" };
+  const proposal = {
+    path: "test/prior.mjs",
+    title: "new behavior",
+    imports: [{ module: "product.mjs", names: ["load"] }],
+    setup: [],
+    assertions: [{ actualExpression: "load()", expectedExpression: "42" }],
+  };
+  const added = placeNodeTests(existing, [proposal], ["extra/new.mjs"]);
+  assert.deepEqual([...added.keys()], ["extra/new.mjs"]);
+  assert.match(added.get("extra/new.mjs")!, /\.\.\/product\.mjs/);
+  assert.throws(() => placeNodeTests(existing, [proposal], []), RangeError);
+});
 import {
   control,
   initialize,

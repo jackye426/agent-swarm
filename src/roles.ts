@@ -1,12 +1,12 @@
 import { z } from "zod";
 import { randomUUID } from "node:crypto";
-import { mkdirSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, unlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { Agent } from "./agent.ts";
-import { git, readText, writeText } from "./git.ts";
+import { git, readText, safePath, writeText } from "./git.ts";
 import { checkRetryBase, restoreRetry } from "./retry.ts";
 import {
-  appendNodeTest,
+  placeNodeTests,
   fixtureTestSchema,
   nodeTestSchema,
   observeFixture,
@@ -222,6 +222,9 @@ export async function workFeature(
   }
   let expected: Record<string, string | number | boolean> = {};
   const unusedTestFiles = p.testFiles.filter((path) => !existing[path]);
+  const initialTestFiles = new Set(
+    p.testFiles.filter((path) => existsSync(safePath(work, path))),
+  );
   const writableTests = testPaths.size
     ? [...testPaths]
     : unusedTestFiles.length
@@ -273,23 +276,28 @@ export async function workFeature(
         testInstructions;
       continue;
     }
-    let content: string;
+    let outputs;
     try {
-      content = tests.reduce(
-        (source, test) => appendNodeTest(source, test),
-        existing[path],
-      );
+      outputs = placeNodeTests(existing, tests, unusedTestFiles);
     } catch (e) {
-      if (!(e instanceof SyntaxError)) throw e;
+      if (!(e instanceof SyntaxError || e instanceof RangeError)) throw e;
       testPrompt =
         e.message +
         ". Correct the test using one expression per field. " +
         testInstructions;
       continue;
     }
-    writeText(work, path, content);
+    for (const prior of testPaths) {
+      if (outputs.has(prior) || retry?.tests.includes(prior)) continue;
+      if (initialTestFiles.has(prior)) writeText(work, prior, existing[prior]);
+      else unlinkSync(safePath(work, prior));
+      testPaths.delete(prior);
+    }
+    for (const [file, content] of outputs) {
+      writeText(work, file, content);
+      testPaths.add(file);
+    }
     testPath = path;
-    testPaths.add(path);
     red = retry ? checkRetryBase(work, m.head, [...testPaths], check) : check();
     commands.push(red);
     if (red.exitCode !== 0 && red.output.includes("ERR_ASSERTION")) break;

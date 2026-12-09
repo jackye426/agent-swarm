@@ -2,6 +2,7 @@ import { posix } from "node:path";
 import { Script } from "node:vm";
 import { z } from "zod";
 import { isolated } from "./sandbox.ts";
+import { scopedFileLimit } from "./git.ts";
 import type { TestFixture } from "./types.ts";
 
 const binding = z.string().regex(/^[A-Za-z_$][A-Za-z0-9_$]*$/);
@@ -138,4 +139,30 @@ export function appendNodeTest(
     "}",
   ].join("\n");
   return (existing ? existing.trimEnd() + "\n\n" : "") + block + "\n";
+}
+
+export function placeNodeTests(
+  existing: Record<string, string>,
+  tests: z.infer<ReturnType<typeof nodeTestSchema>>[],
+  spill: string[],
+) {
+  const edits = new Map<string, string>();
+  for (const test of tests) {
+    let placed = false;
+    for (const path of new Set([test.path, ...spill])) {
+      const content = appendNodeTest(edits.get(path) ?? existing[path], {
+        ...test,
+        path,
+      });
+      if (Buffer.byteLength(content) > scopedFileLimit) continue;
+      edits.set(path, content);
+      placed = true;
+      break;
+    }
+    if (!placed)
+      throw new RangeError(
+        "The generated tests exceed the available approved files. Shorten fixtures and reuse setup.",
+      );
+  }
+  return edits;
 }
