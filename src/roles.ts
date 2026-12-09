@@ -4,6 +4,7 @@ import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { Agent } from "./agent.ts";
 import { git, readText, writeText } from "./git.ts";
+import { checkRetryBase, restoreRetry } from "./retry.ts";
 import {
   appendNodeTest,
   fixtureTestSchema,
@@ -108,6 +109,21 @@ export async function workFeature(
         .flatMap((h) => h.feature.files),
     ]),
   ];
+  const check = (dir = work) => {
+    const result = isolated(dir, p.check);
+    store.event("worker_check", {
+      session: agent.id,
+      feature: feature.id,
+      ...result,
+    });
+    return result;
+  };
+  const baseline = check();
+  if (baseline.exitCode !== 0)
+    throw new Error(
+      "Worker baseline check failed: " + baseline.output.slice(-600),
+    );
+  const retry = restoreRetry(store, m, work, feature);
   const existing = files(work, [
     ...readableModules,
     ...p.testFiles,
@@ -116,6 +132,12 @@ export async function workFeature(
     ...(fixture ? [fixture.module] : []),
   ]);
   const data = {
+    savedAttempt: retry && {
+      completed: retry.completed,
+      remaining: retry.remaining,
+      issues: retry.issues,
+      tests: retry.tests,
+    },
     operatorGuidance: operatorNote(store, m, "resume"),
     observedExamples: observed,
     feature,
@@ -142,22 +164,11 @@ export async function workFeature(
           .flatMap((r) => r.results.filter((x) => x.verdict !== "pass"))
       : [],
   };
-  const check = () => {
-    const result = isolated(work, p.check);
-    store.event("worker_check", {
-      session: agent.id,
-      feature: feature.id,
-      ...result,
-    });
-    return result;
-  };
-  const baseline = check();
-  if (baseline.exitCode !== 0)
-    throw new Error(
-      "Worker baseline check failed: " + baseline.output.slice(-600),
-    );
   let red;
   let testPath = "";
+  const testPaths = new Set(
+    retry?.tests.filter((path) => p.testFiles.includes(path)),
+  );
   const commands = [baseline];
   function incomplete(reason: string): never {
     throw new IncompleteWork({
@@ -175,12 +186,16 @@ export async function workFeature(
       session: agent.id,
       attempt,
       commands,
-      tests: testPath ? [testPath] : [],
+      tests: [...testPaths],
     });
   }
   let expected: Record<string, string | number | boolean> = {};
   const unusedTestFiles = p.testFiles.filter((path) => !existing[path]);
-  const writableTests = unusedTestFiles.length ? unusedTestFiles : p.testFiles;
+  const writableTests = testPaths.size
+    ? [...testPaths]
+    : unusedTestFiles.length
+      ? unusedTestFiles
+      : p.testFiles;
   const schema = nodeTestSchema(writableTests, readableModules, !!p.cliCases);
   const testInstructions = fixture
     ? "The approved fixture in " +
@@ -191,27 +206,48 @@ export async function workFeature(
         JSON.stringify({ start: p.start, cases: p.cliCases })
       : "Choose real named exports. Use previously implemented exports to prepare valid inputs when the project provides them. Supply JavaScript expressions for setup variables, the actual value and the expected value. Each setup expression becomes a const initializer. Use native objects and arrays for records. For example, create items with [], then call add(items, 2). String literal expressions need JavaScript quotes, for example \"'saved'\". The runner emits Node imports and native strict assertions.";
   let testPrompt =
-    "Design ONE focused failing regression test for your assignment. " +
+    (p.cliCases && !fixture
+      ? "Design focused offline regression cases for the assigned feature and each verification step, all in one appropriate test file. "
+      : "Design ONE focused failing regression test for your assignment. ") +
+    (retry
+      ? "Continue the restored implementation. Append distinct cases for each remaining finding, including compatibility checks, using the actual adapter signatures in files. Keep earlier tests. The runner verifies the expanded suite against the original base and the restored implementation. "
+      : "") +
     testInstructions +
     "\n" +
     JSON.stringify(data);
   for (let i = 0; i < 3; i++) {
-    let test;
+    let tests;
     if (fixture) {
       const proposal = await agent.ask(
         testPrompt,
         fixtureTestSchema(writableTests, fixture),
       );
       expected = proposal.expected;
-      test = testFromFixture(fixture, proposal);
+      tests = [testFromFixture(fixture, proposal)];
+    } else if (p.cliCases) {
+      const batch = await agent.ask(
+        testPrompt,
+        z.object({ cases: z.array(schema).min(1).max(12) }),
+      );
+      tests = batch.cases;
     } else {
-      test = await agent.ask(testPrompt, schema);
+      tests = [await agent.ask(testPrompt, schema)];
     }
-    if (testPath && testPath !== test.path)
-      throw new Error("Test revision changed its path");
+    const path = tests[0].path;
+    if ((testPath && testPath !== path) || tests.some((t) => t.path !== path)) {
+      testPrompt =
+        "Use one test path for all cases: " +
+        (testPath || path) +
+        ". " +
+        testInstructions;
+      continue;
+    }
     let content: string;
     try {
-      content = appendNodeTest(existing[test.path], test);
+      content = tests.reduce(
+        (source, test) => appendNodeTest(source, test),
+        existing[path],
+      );
     } catch (e) {
       if (!(e instanceof SyntaxError)) throw e;
       testPrompt =
@@ -220,9 +256,10 @@ export async function workFeature(
         testInstructions;
       continue;
     }
-    writeText(work, test.path, content);
-    testPath = test.path;
-    red = check();
+    writeText(work, path, content);
+    testPath = path;
+    testPaths.add(path);
+    red = retry ? checkRetryBase(work, m.head, [...testPaths], check) : check();
     commands.push(red);
     if (red.exitCode !== 0 && red.output.includes("ERR_ASSERTION")) break;
     testPrompt =
@@ -260,7 +297,8 @@ export async function workFeature(
       tests: checks,
       failingCheck: red.output.slice(-1300),
     });
-  for (let i = 0; i < 3; i++) {
+  if (retry) commands.push(check());
+  for (let i = 0; i < 3 && commands.at(-1)!.exitCode !== 0; i++) {
     const result = await agent.ask(prompt, edits);
     apply(work, feature.files, result.files);
     const checked = check();
@@ -283,7 +321,8 @@ export async function workFeature(
       "Worker tests still fail: " + commands.at(-1)!.output.slice(-1000),
     );
   const summary = await agent.ask(
-    "All runner tests pass. Hand back your actual completed work, unfinished work, discovered issues and skill adherence. Empty arrays/string are appropriate for no issues or remaining work.",
+    "All runner tests pass. Hand back your actual completed work, unfinished work, discovered issues and skill adherence. Empty arrays/string are appropriate for no issues or remaining work. Report only this assigned feature. Verification via recorded adapters is sufficient wherever the contract calls for offline checks. Final check output: " +
+      commands.at(-1)!.output.slice(-3200),
     handoffSchema,
   );
   if (
@@ -302,7 +341,7 @@ export async function workFeature(
       session: agent.id,
       attempt,
       commands,
-      tests: [testPath],
+      tests: [...testPaths],
     });
   }
   git(
@@ -310,7 +349,7 @@ export async function workFeature(
     "add",
     "--",
     ...feature.files.filter((x) => readText(work, x, true) || existing[x]),
-    testPath,
+    ...testPaths,
   );
   git(
     work,
@@ -329,7 +368,7 @@ export async function workFeature(
     session: agent.id,
     attempt,
     commands,
-    tests: [testPath],
+    tests: [...testPaths],
   };
 }
 export async function scrutinize(

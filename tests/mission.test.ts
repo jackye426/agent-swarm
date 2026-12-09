@@ -12,6 +12,7 @@ import {
 import { join, resolve } from "node:path";
 import { tmpdir } from "node:os";
 import { Agent } from "../src/agent.ts";
+import { restoreRetry } from "../src/retry.ts";
 import { cliProbe } from "../src/cli-validation.ts";
 import {
   handoffFindings,
@@ -613,8 +614,25 @@ test("an incomplete worker and coverage suggestion survive reopening and dispatc
   if (available.status !== 0)
     return t.skip("requires a working Bubblewrap sandbox");
   let outcomes = 0;
+  let implementationCalls = 0;
   t.mock.method(Agent.prototype, "ask", async (prompt: string) => {
-    if (prompt.includes("Design ONE"))
+    if (prompt.includes("Design ONE")) {
+      if (outcomes === 1) {
+        assert.match(prompt, /Continue the restored implementation/);
+        assert.match(prompt, /rows.push/);
+        return {
+          path: "test/booking.test.mjs",
+          title: "the saved booking retains the supplied name",
+          imports: [{ module: "booking.mjs", names: ["book"] }],
+          setup: [
+            { name: "rows", expression: "[]" },
+            { name: "confirmation", expression: "book(rows, 'Jun')" },
+          ],
+          assertions: [
+            { actualExpression: "rows[0]?.name", expectedExpression: "'Jun'" },
+          ],
+        };
+      }
       return {
         path: "test/booking.test.mjs",
         title: "a booking displays confirmation",
@@ -627,7 +645,9 @@ test("an incomplete worker and coverage suggestion survive reopening and dispatc
           },
         ],
       };
-    if (prompt.includes("Implement the smallest"))
+    }
+    if (prompt.includes("Implement the smallest")) {
+      implementationCalls++;
       return {
         expectedBehavior: "Record the guest and return the confirmation.",
         files: [
@@ -638,6 +658,7 @@ test("an incomplete worker and coverage suggestion survive reopening and dispatc
           },
         ],
       };
+    }
     if (prompt.includes("Hand back")) {
       const partial = ++outcomes === 1;
       return {
@@ -684,6 +705,31 @@ test("an incomplete worker and coverage suggestion survive reopening and dispatc
     ["retry", "dismiss"],
   );
   assert.equal((await step(store, partial.version)).version, decided.version);
+  const saved = reopened.events().find((e) => e.kind === "incomplete_handoff")!
+    .data as Handoff;
+  const patchPath = join(home, saved.patchEvidence!);
+  const patch = readFileSync(patchPath, "utf8");
+  const work = checkout(home, m.base);
+  assert.equal(
+    restoreRetry(reopened, { ...decided, head: "stale" }, work, saved.feature),
+    undefined,
+  );
+  assert.equal(
+    restoreRetry(
+      reopened,
+      { ...decided, revision: "different" },
+      work,
+      saved.feature,
+    ),
+    undefined,
+  );
+  writeFileSync(patchPath, patch.replaceAll("booking.mjs", "unapproved.mjs"));
+  assert.throws(
+    () => restoreRetry(reopened, decided, work, saved.feature),
+    /approved files/,
+  );
+  assert.equal(git(work, "status", "--porcelain"), "");
+  writeFileSync(patchPath, patch);
   const retried = await step(store, decided.version);
   assert.equal(retried.stage, "scrutiny", retried.blocked ?? "");
   assert.equal(
@@ -691,6 +737,23 @@ test("an incomplete worker and coverage suggestion survive reopening and dispatc
     retried.version,
   );
   assert.equal(outcomes, 2);
+  assert.equal(implementationCalls, 1);
+  assert.equal(
+    reopened.events().filter((e) => e.kind === "retry_restored").length,
+    1,
+  );
+  assert.match(
+    git(
+      join(home, "repo.git"),
+      "show",
+      retried.head + ":test/booking.test.mjs",
+    ),
+    /the saved booking retains the supplied name/,
+  );
+  assert.deepEqual(
+    retried.handoffs[0].commands.map((c) => c.exitCode),
+    [0, 1, 0],
+  );
   assert.equal(retried.handoffs.length, 1);
   const item = missionReview(reopened, "CONFIRM").traces[0];
   assert.deepEqual(
