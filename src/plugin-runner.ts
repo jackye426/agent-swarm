@@ -11,26 +11,37 @@ import {
   clientView,
   submitPlan,
 } from "./client-orchestration.ts";
-import { safePath } from "./git.ts";
+import { checkout, safePath } from "./git.ts";
+import { draftTree, projectName, ProjectCatalog } from "./project-catalog.ts";
 import {
   control,
   initialize,
   proposalDigest,
   recoverPrepared,
+  validateProjectCheckout,
 } from "./mission.ts";
 import { ensureJob } from "./plugin-job.ts";
 import { registerMission } from "./registry.ts";
 import { missionReview } from "./review.ts";
 import { Store } from "./store.ts";
-import type { DispatchRole, Mission, MissionRouting } from "./types.ts";
+import type {
+  DispatchRole,
+  Mission,
+  MissionRouting,
+  Project,
+} from "./types.ts";
 
-const label = z.string().regex(/^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/);
+const label = projectName;
 const model = z.string().trim().min(1);
 const configSchema = z.strictObject({
   stateDir: z.string().min(1),
+  githubOwners: z.array(z.string().regex(/^[A-Za-z0-9-]+$/)).default([]),
   projects: z.record(
     label,
-    z.strictObject({ repo: z.string().min(1), manifest: z.string().min(1) }),
+    z.strictObject({
+      repo: z.string().min(1),
+      manifest: z.string().min(1).optional(),
+    }),
   ),
   primary: z.discriminatedUnion("provider", [
     z.strictObject({
@@ -58,12 +69,23 @@ const configSchema = z.strictObject({
 function view(store: Store, assignmentId?: string, paths?: string[]) {
   store.db.exec("BEGIN");
   try {
-    const m = store.read();
+    const m = store.readState();
+    const planning = !m.project
+      ? {
+          brief: m.brief,
+          project_manifest: null,
+          available_roles: [],
+          requires: "scope_mission",
+          inventory: draftTree(join(store.dir, "repo.git"), m.head, paths),
+        }
+      : m.client
+        ? clientView(store, m, assignmentId, paths)
+        : {};
     return {
       mission_id: m.id,
       version: m.version,
       orchestration: m.client ? "client" : "runner",
-      ...(m.client ? clientView(store, m, assignmentId, paths) : {}),
+      ...planning,
       project: m.routing?.project ?? m.client?.project,
       stage: m.stage,
       revision: m.revision || null,
@@ -97,6 +119,7 @@ export class PluginRunner {
   config: z.infer<typeof configSchema>;
   state: string;
   index: DatabaseSync;
+  catalog: ProjectCatalog;
   constructor(configPath: string) {
     const base = dirname(resolve(configPath));
     this.config = configSchema.parse(
@@ -104,10 +127,11 @@ export class PluginRunner {
     );
     for (const p of Object.values(this.config.projects)) {
       p.repo = resolve(base, p.repo);
-      p.manifest = resolve(base, p.manifest);
+      if (p.manifest) p.manifest = resolve(base, p.manifest);
     }
     if (
-      !Object.keys(this.config.projects).length ||
+      (!Object.keys(this.config.projects).length &&
+        !this.config.githubOwners.length) ||
       !Object.keys(this.config.reviewers).length
     )
       throw new Error("Configure at least one project and one reviewer");
@@ -121,6 +145,12 @@ export class PluginRunner {
     this.index.exec(
       "PRAGMA busy_timeout=5000; CREATE TABLE IF NOT EXISTS requests (request TEXT PRIMARY KEY, fingerprint TEXT NOT NULL, mission TEXT UNIQUE NOT NULL, directory TEXT UNIQUE NOT NULL)",
     );
+    this.catalog = new ProjectCatalog(
+      this.config.projects,
+      this.config.githubOwners,
+      this.state,
+      this.index,
+    );
   }
   open(id: string) {
     const row = this.index
@@ -128,7 +158,7 @@ export class PluginRunner {
       .get(id);
     if (!row) throw new Error("Unknown plugin mission");
     const store = new Store(String(row.directory));
-    if (store.read().id === id) return store;
+    if (store.readState().id === id) return store;
     store.close();
     throw new Error("Mission directory identity changed");
   }
@@ -187,12 +217,9 @@ export class PluginRunner {
     profile: string,
     mode?: "client",
   ) {
-    if (
-      !Object.hasOwn(this.config.projects, project) ||
-      !Object.hasOwn(this.config.reviewers, profile)
-    )
+    if (!Object.hasOwn(this.config.reviewers, profile))
       throw new Error("Unknown registered project or reviewer profile");
-    const source = this.config.projects[project];
+    const source = this.catalog.source(project);
     brief = brief.trim();
     const fingerprint = createHash("sha256")
       .update(
@@ -227,7 +254,7 @@ export class PluginRunner {
         );
         this.index
           .prepare("INSERT INTO requests VALUES (?,?,?,?)")
-          .run(request, fingerprint, store.read().id, store.dir);
+          .run(request, fingerprint, store.readState().id, store.dir);
         registerMission(store);
       }
       this.index.exec("COMMIT");
@@ -266,6 +293,29 @@ export class PluginRunner {
     const store = this.open(id);
     try {
       return view(store, assignmentId, paths);
+    } finally {
+      store.close();
+    }
+  }
+  async scope(id: string, version: number, project: Project) {
+    const store = this.open(id);
+    try {
+      return await store.exclusive(async () => {
+        const draft = store.readState();
+        if (
+          !draft.client?.perMissionScope ||
+          draft.stage !== "draft" ||
+          draft.version !== version
+        )
+          throw new Error(
+            "Only the current draft of a project with per-mission scope can accept a manifest",
+          );
+        validateProjectCheckout(checkout(store.dir, draft.head), project);
+        store.persist({ ...draft, project }, "project_scoped", {
+          commit: draft.head,
+        });
+        return view(store);
+      });
     } finally {
       store.close();
     }

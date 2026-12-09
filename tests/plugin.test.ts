@@ -281,10 +281,13 @@ test("authenticated HTTP advertises only registered project tools and rejects un
     "decide_finding",
     "dispatch_agent",
     "get_mission",
+    "list_projects",
     "open_mission",
     "plan_mission",
+    "register_project",
     "resume_mission",
     "review_mission",
+    "scope_mission",
     "submit_correction",
     "submit_plan",
   ]);

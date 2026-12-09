@@ -22,7 +22,7 @@ export function registerMission(store: Store) {
   const db = registry();
   try {
     db.prepare("INSERT OR REPLACE INTO missions(id,dir) VALUES (?,?)").run(
-      store.read().id,
+      store.readState().id,
       realpathSync(store.dir),
     );
   } finally {
@@ -45,7 +45,7 @@ export function openMission(input: string) {
     const row = db.prepare("SELECT dir FROM missions WHERE id=?").get(input);
     if (!row) throw new Error("Unknown mission ID or directory: " + input);
     const store = new Store(String(row.dir));
-    if (store.read().id === input) return store;
+    if (store.readState().id === input) return store;
     store.close();
     throw new Error("Registered directory now belongs to a different mission");
   } finally {
@@ -62,7 +62,7 @@ export function listMissions() {
         let store: Store | undefined;
         try {
           store = new Store(String(row.dir));
-          const m = store.read();
+          const m = store.readState();
           if (m.id !== row.id) throw new Error("directory reassigned");
           return {
             id: m.id,

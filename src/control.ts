@@ -1,7 +1,12 @@
-import type { Mission } from "./types.ts";
+import type { MissionState } from "./types.ts";
 import type { Store } from "./store.ts";
 
-export function controlView(m: Mission, events: ReturnType<Store["events"]>) {
+export function controlView(
+  m: MissionState,
+  events: ReturnType<Store["events"]>,
+) {
+  if (!m.project)
+    return "Mission " + m.id + " is waiting for scope_mission at " + m.head;
   const first = events[0]?.at;
   const last = events.at(-1)?.at;
   const elapsed =

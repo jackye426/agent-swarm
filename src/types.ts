@@ -247,10 +247,17 @@ export interface Mission {
   triageReturn?: "worker" | "validated";
   models: Partial<Record<Role, { model: string; effort?: string }>>;
   routing?: MissionRouting;
-  client?: { project: string; reviewerProfile: string };
+  client?: { project: string; reviewerProfile: string; perMissionScope?: boolean };
   assignment?: Assignment;
   firstValidator?: Report["role"];
 }
+export type MissionState =
+  | Mission
+  | (Omit<Mission, "project" | "stage"> & {
+      project: null;
+      stage: "draft";
+    });
+
 export function unique(values: string[], description: string) {
   if (new Set(values).size !== values.length)
     throw new Error("Duplicate " + description);

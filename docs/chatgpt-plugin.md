@@ -30,6 +30,7 @@ Create `~/.config/taskgraph/runner.json`, or set `TASKGRAPH_RUNNER_CONFIG` to it
 ```json
 {
   "stateDir": "/srv/taskgraph/missions",
+  "githubOwners": ["YOUR_GITHUB_OWNER"],
   "projects": {
     "booking": {
       "repo": "/srv/projects/booking",
@@ -46,6 +47,10 @@ Create `~/.config/taskgraph/runner.json`, or set `TASKGRAPH_RUNNER_CONFIG` to it
   }
 }
 ```
+
+Call `list_projects` to see the current registry. To add a repository from an enabled GitHub owner, ask the chat to register `OWNER/REPO` under a project name. `register_project` stores a snapshot of its default branch on the runner. Both clients can open it immediately. Preconfigured local repositories can also use a `repo` entry with an optional `manifest`. Operator-supplied manifests continue to govern those projects.
+
+For a project with per-mission scope, `open_mission` pins a commit and returns a draft. Use `get_mission` with directory names to explore the tree. Use `scope_mission` to set the relevant product and test paths, skill, start and check commands, and validator for the brief. Submit the plan and present its exact revision for approval. Unattended missions require an operator-configured manifest.
 
 Inject the verifier key into the runner environment under the configured name. The endpoint must support Chat Completions with strict JSON Schema. The reviewer receives the approved assertions, scoped and cumulative diffs, and check evidence. The orchestrator, worker and browser-planning sessions use the selected primary model. Chromium and the CLI validation driver produce the observations. Only the scrutiny adapter reads the verifier key. An explicitly configured loopback model can be used for local testing with `{"provider":"local","model":"booking-qwen","url":"http://127.0.0.1:18941/v1"}`. Each mission pins its route when planned.
 

@@ -1,7 +1,7 @@
 import { DatabaseSync } from "node:sqlite";
 import { join } from "node:path";
 import { existsSync } from "node:fs";
-import type { Mission } from "./types.ts";
+import type { Mission, MissionState } from "./types.ts";
 
 export class Store {
   db: DatabaseSync;
@@ -47,17 +47,23 @@ export class Store {
       throw e;
     }
   }
-  read(): Mission {
+  readState(): MissionState {
     const row = this.db.prepare("SELECT body FROM state WHERE id=1").get();
     if (!row) throw new Error("Missing mission state");
     return JSON.parse(String(row.body));
+  }
+  read(): Mission {
+    const state = this.readState();
+    if (!state.project)
+      throw new Error("Set the draft's project manifest with scope_mission first");
+    return state;
   }
   event(kind: string, data: unknown) {
     this.db
       .prepare("INSERT INTO events(at, kind, data) VALUES (?, ?, ?)")
       .run(new Date().toISOString(), kind, JSON.stringify(data));
   }
-  persist(m: Mission, kind: string, data: unknown = {}) {
+  persist(m: MissionState, kind: string, data: unknown = {}) {
     m.version++;
     this.transaction(() => {
       this.db

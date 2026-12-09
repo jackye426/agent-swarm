@@ -2,7 +2,13 @@ import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { spawnSync } from "node:child_process";
 import { EventEmitter, once } from "node:events";
-import { cpSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import {
+  cpSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import { createServer, type Server } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -86,13 +92,59 @@ test("a chat can inspect a fresh mission before any model route or credential is
     config,
     JSON.stringify({
       stateDir: "missions",
-      projects: { importer: { repo, manifest: join(example, "project.json") } },
+      projects: {
+        importer: { repo, manifest: join(example, "project.json") },
+        other: { repo },
+      },
       primary: { provider: "chatgpt-plan" },
       reviewers: { independent: {} },
     }),
   );
   const runner = new PluginRunner(config);
   t.after(() => runner.close());
+  const request = randomUUID();
+  const unscoped = runner.plan(
+    request,
+    "other",
+    "Inspect record IDs.",
+    "independent",
+    "client",
+  );
+  assert.equal(unscoped.project_manifest, null);
+  assert.equal(
+    runner.plan(
+      request,
+      "other",
+      "Inspect record IDs.",
+      "independent",
+      "client",
+    ).mission_id,
+    unscoped.mission_id,
+  );
+  assert.ok(
+    runner
+      .status(unscoped.mission_id, undefined, ["fixtures"])
+      .inventory?.includes("fixtures/single.mjs"),
+  );
+  runner.recover();
+  const manifest = JSON.parse(
+    readFileSync(join(example, "project.json"), "utf8"),
+  );
+  await assert.rejects(
+    runner.scope(unscoped.mission_id, 0, manifest),
+    /current/,
+  );
+  const scoped = await runner.scope(
+    unscoped.mission_id,
+    unscoped.version,
+    manifest,
+  );
+  assert.equal(scoped.commit, unscoped.commit);
+  assert.equal(scoped.project_manifest?.start[0], "node");
+  await assert.rejects(
+    runner.scope(scoped.mission_id, unscoped.version, manifest),
+    /current/,
+  );
   const draft = runner.plan(
     randomUUID(),
     "importer",
@@ -101,6 +153,7 @@ test("a chat can inspect a fresh mission before any model route or credential is
     "client",
   );
   assert.equal(draft.stage, "draft");
+  await assert.rejects(runner.scope(draft.mission_id, draft.version, manifest), /per-mission scope/);
   assert.equal(draft.reviewer_profile, "independent");
   assert.equal(draft.primary_model, undefined);
   assert.ok(draft.inventory?.includes("storage.mjs"));

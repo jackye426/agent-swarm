@@ -5,11 +5,11 @@ import { control, initialize, step } from "./mission.ts";
 import { controlView } from "./control.ts";
 import { listMissions, openMission, registerMission } from "./registry.ts";
 import { exportReview, missionReview } from "./review.ts";
-import type { Mission } from "./types.ts";
+import type { MissionState } from "./types.ts";
 
 const usage =
   "mission plan DIR LOCAL_REPO BRIEF.md PROJECT.json | list | watch ID [--after SEQ] [--once] | review ID [--assertion ID | --export DIR] | status/control/events ID | answer ID TEXT | approve/decline ID REVISION | step ID [VERSION] | run/pause/resume ID | revalidate ID REASON | resolve ID FINDING retry/dismiss/follow_up REASON | revise ID BRIEF.md | model ID ROLE MODEL [EFFORT]. A directory can also identify a mission.";
-function stateLine(m: Mission) {
+function stateLine(m: MissionState) {
   return {
     id: m.id,
     stage: m.stage,
@@ -37,7 +37,7 @@ async function watch(store: Store, args: string[]) {
     else throw new Error(usage);
   }
   for (;;) {
-    const m = store.read();
+    const m = store.readState();
     for (const e of store.events(cursor)) {
       console.log(JSON.stringify(e));
       cursor = e.seq;
@@ -61,8 +61,12 @@ async function main() {
         )
       : openMission(path);
   try {
-    let m = store.read();
     if (action === "watch") return await watch(store, args);
+    if (action === "status") return print(store.readState());
+    if (action === "events") return print(store.events());
+    if (action === "control")
+      return console.log(controlView(store.readState(), store.events()));
+    let m = store.read();
     if (action === "review") {
       if (
         args.length &&
@@ -75,9 +79,6 @@ async function main() {
           : missionReview(store, args[1]),
       );
     }
-    if (action === "events") return print(store.events());
-    if (action === "control")
-      return console.log(controlView(m, store.events()));
     if (action === "plan") {
       registerMission(store);
       m = await step(store);
@@ -100,7 +101,7 @@ async function main() {
           break;
         m = await step(store, m.version);
       }
-    } else if (action !== "status") m = await control(store, action, args);
+    } else m = await control(store, action, args);
     print(m);
     if (m.blocked && ["run", "step", "plan"].includes(action))
       process.exitCode = 2;

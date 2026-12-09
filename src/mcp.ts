@@ -15,7 +15,8 @@ import {
   repairSchema,
   submitCorrection,
 } from "./client-orchestration.ts";
-import { dispatchRoles } from "./types.ts";
+import { dispatchRoles, projectSchema } from "./types.ts";
+import { githubRepository, projectName } from "./project-catalog.ts";
 
 function response(data: Record<string, unknown>) {
   return {
@@ -53,10 +54,44 @@ export function missionServer(runner: PluginRunner) {
     .describe("Current mission version from get_mission");
   const create = {
     request_id: z.uuid(),
-    project: z.enum(Object.keys(runner.config.projects)),
+    project: projectName.describe(
+      "Project name from list_projects or register_project",
+    ),
     brief: z.string().trim().min(1).max(24_000),
     reviewer_profile: z.enum(Object.keys(runner.config.reviewers)),
   };
+  server.registerTool(
+    "list_projects",
+    {
+      description:
+        "List the current registered projects and GitHub owners enabled for registration.",
+      annotations: read,
+      inputSchema: {},
+    },
+    () => response(runner.catalog.list()),
+  );
+  server.registerTool(
+    "register_project",
+    {
+      description:
+        "Register a GitHub repository for chat-led missions. Use a unique project name and an enabled GitHub owner. Repeating the same registration returns the existing project.",
+      annotations: write,
+      inputSchema: { project: projectName, repository: githubRepository },
+    },
+    async ({ project, repository }) =>
+      response(await runner.catalog.register(project, repository)),
+  );
+  server.registerTool(
+    "scope_mission",
+    {
+      description:
+        "Set the file scope, project skill, start command and checks for a draft that requires scope_mission. Use get_mission with repository directories to see more names. Submit the plan separately for approval.",
+      annotations: { ...write, idempotentHint: false },
+      inputSchema: { mission_id: id, version, manifest: projectSchema },
+    },
+    async ({ mission_id, version, manifest }) =>
+      response(await runner.scope(mission_id, version, manifest)),
+  );
   server.registerTool(
     "open_mission",
     {

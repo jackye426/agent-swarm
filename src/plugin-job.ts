@@ -28,7 +28,8 @@ function jobLease(dir: string) {
   }
 }
 export function ensureJob(store: Store) {
-  if (!runnable(store.read())) return;
+  const mission = store.readState();
+  if (!mission.project || !runnable(mission)) return;
   const available = jobLease(store.dir);
   if (!available) return;
   available.close();

@@ -44,20 +44,14 @@ import {
   type DispatchRole,
   type Feature,
   type Mission,
+  type MissionState,
+  type Project,
   type MissionRouting,
   type Milestone,
   type Role,
 } from "./types.ts";
 
-export function initialize(
-  dir: string,
-  source: string,
-  briefFile: string | { text: string },
-  config: string,
-  routing?: MissionRouting,
-  client?: Mission["client"],
-) {
-  const project = projectSchema.parse(JSON.parse(readFileSync(config, "utf8")));
+export function validateProjectCheckout(work: string, project: Project) {
   if (project.cliCases) {
     if (!Object.keys(project.cliCases).length)
       throw new Error("Specify at least one CLI case");
@@ -92,6 +86,29 @@ export function initialize(
       .some((p) => !project.productFiles.includes(p))
   )
     throw new Error("Initial file scope exceeds the project manifest");
+  for (const path of [
+    ...project.contextFiles,
+    ...Object.values(project.skills),
+    ...fixtureModules,
+  ])
+    readText(work, path);
+}
+
+export function initialize(
+  dir: string,
+  source: string,
+  briefFile: string | { text: string },
+  config: string | undefined,
+  routing?: MissionRouting,
+  client?: Mission["client"],
+) {
+  if (!config && !client)
+    throw new Error(
+      "This project needs a mission scope. Use open_mission and scope_mission, or configure an operator manifest for unattended runs.",
+    );
+  const project = config
+    ? projectSchema.parse(JSON.parse(readFileSync(config, "utf8")))
+    : null;
   const brief = (
     typeof briefFile === "string"
       ? readFileSync(briefFile, "utf8")
@@ -110,14 +127,9 @@ export function initialize(
       branch = "mission/" + id;
     const head = makeRepo(dir, src, branch);
     const work = checkout(dir, head);
-    for (const path of [
-      ...project.contextFiles,
-      ...Object.values(project.skills),
-      ...fixtureModules,
-    ])
-      readText(work, path);
+    if (project) validateProjectCheckout(work, project);
     store = new Store(dir, true);
-    const m: Mission = {
+    const m: MissionState = {
       id,
       branch,
       base: head,
@@ -139,7 +151,7 @@ export function initialize(
       reports: [],
       models: {},
       routing,
-      client,
+      client: client && !config ? {...client, perMissionScope: true} : client,
     };
     store.persist(m, "created", { head, branch });
     return store;

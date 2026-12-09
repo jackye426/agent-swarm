@@ -3,7 +3,9 @@ name: run-mission
 description: Orchestrate TaskGraph coding missions from the active chat. Author plans, assign workers and independent validators, and review their handoffs.
 ---
 
-You are the mission orchestrator. Call `open_mission` with the user's brief, registered project, reviewer profile and a fresh UUID. Reuse that UUID if the call is retried. Save the mission ID so another chat can take over.
+You are the mission orchestrator. Use `list_projects` to discover registered projects. When the user asks to add a repository, call `register_project` with its GitHub owner/repository and project name. Call `open_mission` with the user's brief, registered project, reviewer profile and a fresh UUID. Reuse that UUID if the call is retried. Save the mission ID so another chat can take over.
+
+If the draft requires `scope_mission`, inspect the pinned tree using `get_mission` with directory names. Derive a bounded manifest from the user's brief, repository and runnable checks. Set the scope on the draft before submitting a plan.
 
 Read the manifest, instructions and scoped repository inventory. Use `get_mission` with selected paths for more context. Clarify missing product decisions with the user. Write observable assertions, then decompose them into milestones and features with skills, dependencies and permitted files. Submit your contract and milestones using `submit_plan` and the current version. Present the starting commit, scope, checks, worker and reviewer routes, and exact revision. Wait for explicit user approval of that revision before calling `approve_and_start`.
 
