@@ -116,7 +116,7 @@ const assertion = {
   afterReload: false,
 };
 
-function setup(t: TestContext) {
+function setup(t: TestContext, testFiles?: string[]) {
   const dir = mkdtempSync(join(tmpdir(), "missions-test-")),
     source = join(dir, "source"),
     home = join(dir, "mission");
@@ -133,6 +133,7 @@ function setup(t: TestContext) {
   );
   t.after(() => store.close());
   const m = store.read();
+  if (testFiles) m.project.testFiles = testFiles;
   m.contract = { assertions: [assertion] };
   m.milestones = [{ id: "first", title: "Booking", features: [feature] }];
   m.revision = proposalDigest(m);
@@ -723,8 +724,8 @@ test("a configured fixture is present at initialization and outside worker edit 
   );
 });
 
-test("an incomplete worker and coverage suggestion survive reopening and dispatch redelivery", async (t) => {
-  const { store, home, m } = setup(t);
+async function exerciseWorkerRetry(t: TestContext, fullTestFile: boolean) {
+  const { store, home, m } = setup(t, fullTestFile ? ["test/booking.test.mjs"] : undefined);
   const available = spawnSync("bwrap", [
     "--unshare-user",
     "--ro-bind",
@@ -759,7 +760,9 @@ test("an incomplete worker and coverage suggestion survive reopening and dispatc
         path: "test/booking.test.mjs",
         title: "a booking displays confirmation",
         imports: [{ module: "booking.mjs", names: ["book"] }],
-        setup: [],
+        setup: fullTestFile
+          ? [{ name: "rows", expression: "[] /*" + "x".repeat(31500) + "*/" }]
+          : [],
         assertions: [
           {
             actualExpression: "book([], 'Sam')",
@@ -870,14 +873,14 @@ test("an incomplete worker and coverage suggestion survive reopening and dispatc
     reopened.events().filter((e) => e.kind === "retry_restored").length,
     1,
   );
-  assert.match(
-    git(
-      join(home, "repo.git"),
-      "show",
-      retried.head + ":test/booking.test.mjs",
-    ),
-    /the saved booking retains the supplied name/,
-  );
+  const acceptedTests = git(join(home, "repo.git"), "show", retried.head + ":test/booking.test.mjs");
+  if (fullTestFile) {
+    assert.match(acceptedTests, /a booking displays confirmation/);
+    assert.doesNotMatch(acceptedTests, /the saved booking retains the supplied name/);
+    assert.equal(reopened.events().filter(e => e.kind === "retry_tests_reused").length, 1);
+  } else {
+    assert.match(acceptedTests, /the saved booking retains the supplied name/);
+  }
   assert.deepEqual(
     retried.handoffs[0].commands.map((c) => c.exitCode),
     [0, 1, 0],
@@ -901,7 +904,12 @@ test("an incomplete worker and coverage suggestion survive reopening and dispatc
     ["retry", "verified"],
   );
   assert.equal(item.findings[1].decisions.length, 1);
-});
+}
+
+test("an incomplete worker and coverage suggestion survive reopening and dispatch redelivery",
+  t => exerciseWorkerRetry(t, false));
+test("a full retry test file reuses the saved assertion only after reproducing it on the base",
+  t => exerciseWorkerRetry(t, true));
 
 test("required findings survive stale proofs and ordinary operator controls; fresh passes close them", async (t) => {
   const { store, m } = setup(t);

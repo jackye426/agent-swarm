@@ -141,6 +141,8 @@ export function appendNodeTest(
   return (existing ? existing.trimEnd() + "\n\n" : "") + block + "\n";
 }
 
+export class TestCapacityError extends RangeError {}
+
 export function placeNodeTests(
   existing: Record<string, string>,
   tests: z.infer<ReturnType<typeof nodeTestSchema>>[],
@@ -160,7 +162,7 @@ export function placeNodeTests(
       break;
     }
     if (!placed)
-      throw new RangeError(
+      throw new TestCapacityError(
         "The generated tests exceed the available approved files. Shorten fixtures and reuse setup.",
       );
   }

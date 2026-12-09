@@ -8,6 +8,7 @@ import { checkRetryBase, restoreRetry } from "./retry.ts";
 import {
   placeNodeTests,
   repairTestSetup,
+  TestCapacityError,
   fixtureTestSchema,
   nodeTestSchema,
   observeFixture,
@@ -330,6 +331,21 @@ export async function workFeature(
       );
       outputs = new Map([...amended, ...additions]);
     } catch (e) {
+      // A restored test may already reproduce the regression even if no approved
+      // file can fit the new case. Verify its original assertions on the base.
+      if (e instanceof TestCapacityError && retry && i === 0 && testPaths.size && !amended.size) {
+        red = checkRetryBase(work, m.head, [...testPaths], check);
+        commands.push(red);
+        if (red.exitCode !== 0 && red.output.includes("ERR_ASSERTION")) {
+          store.event("retry_tests_reused", {
+            session: agent.id,
+            feature: feature.id,
+            base: m.head,
+            tests: [...testPaths],
+          });
+          break;
+        }
+      }
       if (!(e instanceof SyntaxError || e instanceof RangeError)) throw e;
       testPrompt =
         e.message +
