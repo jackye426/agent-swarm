@@ -1,3 +1,4 @@
+import { attachSource } from "./review-evidence.ts";
 import { submitOrder, type WorkflowChoice } from "./workflow.ts";
 import { createHash, randomUUID } from "node:crypto";
 import { mkdirSync, readFileSync } from "node:fs";
@@ -395,6 +396,11 @@ export class PluginRunner {
       ensureJob(store);
       return view(store);
     } finally { store.close(); }
+  }
+  async attachReviewSource(id: string, revision: string, input: Parameters<typeof attachSource>[2]) {
+    const store = this.open(id);
+    try { return await attachSource(store, revision, input); }
+    finally { store.close(); }
   }
   sendMessage(id: string, revision: string, assignment: string | null, request: string, body: MessageBody) {
     const store = this.open(id);

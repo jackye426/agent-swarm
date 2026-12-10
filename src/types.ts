@@ -179,8 +179,10 @@ export type Result = {
   verdict: "pass" | "fail" | "inconclusive";
   observed: string;
   evidence?: string;
+  claims?: import("./review-evidence.ts").ClaimReceipt[];
 };
 export type Report = {
+  sourceVersion?: string;
   assignment?: string;
   role: "browser" | "cli" | "scrutiny";
   session: string;
@@ -258,6 +260,7 @@ export interface Mission {
   corrections: Feature[];
   handoffs: Handoff[];
   reports: Report[];
+  reviewSources?: import("./review-evidence.ts").Source[];
   findings?: Finding[];
   triageReturn?: "worker" | "validated";
   models: Partial<Record<Role, { model: string; effort?: string }>>;

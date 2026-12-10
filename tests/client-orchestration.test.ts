@@ -520,6 +520,10 @@ test(
             return;
           }
           reply = {
+            claims: JSON.parse(prompt.split("\nResponse schema:")[0]).assertions.map((a:{id:string}) => ({
+              assertion:a.id, claim:"The approved check succeeded", method:"inspection", source:"project_check",
+              quote:"exit 0", verdict:"pass", observation:"The independent check exited successfully.",
+            })),
             summary: "Reviewed the current candidate.",
             defects: [],
             coverageNotes: [],

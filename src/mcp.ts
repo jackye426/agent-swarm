@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { sourceInput } from "./review-evidence.ts";
 import { questionDefinition,workflowDefinition,workflowEvent } from "./question-events.ts";
 import { workflowChoice } from "./workflow.ts";
 import { createHash, timingSafeEqual } from "node:crypto";
@@ -159,6 +160,10 @@ export function missionServer(runner: PluginRunner) {
     annotations: write, inputSchema: {...approved, request_id:z.uuid(), choice:workflowChoice},
   }, async ({mission_id,version,revision,request_id,choice}) =>
     response(await runner.workflow(mission_id,version,revision,request_id,choice)));
+  server.registerTool("attach_review_source", {
+    description: "Attach independently collected primary JSON records for scrutiny on an approved revision. Supply the observer or artifact origin and the exact JSON. Use immutable names. Attach before dispatching review.",
+    annotations: write, inputSchema: { mission_id: id, revision, ...sourceInput.shape },
+  }, async ({mission_id, revision, ...input}) => response(await runner.attachReviewSource(mission_id, revision, input)));
   server.registerTool("send_mission_message", {
     description: "Start a conversation with a worker or reply while it runs. Use assignment_id to address the active worker, or omit it for mission-wide guidance. Set reply_to to the question ID when answering. Reuse request_id on a transport retry.",
     annotations: write,

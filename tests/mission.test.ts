@@ -12,6 +12,7 @@ import {
 } from "node:fs";
 import { join, resolve } from "node:path";
 import { tmpdir } from "node:os";
+import { attachSource, checkClaim, sourceVersion, summarizeClaims } from "../src/review-evidence.ts";
 import { Agent } from "../src/agent.ts";
 import { restoreRegression, restoreRetry } from "../src/retry.ts";
 import { advanceDelegatedMission, enableDelegation } from "../src/delegation.ts";
@@ -126,6 +127,12 @@ const assertion = {
   visibleText: "Booking confirmed",
   afterReload: false,
 };
+
+function testClaim(store: Store, m: Mission) {
+  return checkClaim(store, m, "observer", {assertion:"CONFIRM",claim:"The independent command succeeded",
+    method:"inspection",source:"project_check",quote:"exit 0",verdict:"pass",observation:"Exit status was zero"},
+    {candidate_diff:"",project_check:"exit 0"});
+}
 
 function setup(t: TestContext, testFiles?: string[]) {
   const dir = mkdtempSync(join(tmpdir(), "missions-test-")),
@@ -1031,7 +1038,8 @@ test("required findings survive stale proofs and ordinary operator controls; fre
     revision: m.revision,
     candidate: m.head,
     milestone: 0,
-    results: [{ id: "CONFIRM", verdict, observed: session }],
+    sourceVersion: sourceVersion(m),
+    results: [{ id: "CONFIRM", verdict, observed: session, claims:[testClaim(store,m)] }],
   });
   const failed = report("browser", "fail", "missing-notice");
   m.reports = [report("scrutiny", "pass", "scrutiny-1"), failed];
@@ -1138,7 +1146,8 @@ test("covered review suggestions cite both passing sessions without dispatching 
     revision: m.revision,
     candidate: m.head,
     milestone: 0,
-    results: [{ id: "CONFIRM", verdict: "pass", observed: "passed checks" }],
+    sourceVersion: sourceVersion(m),
+    results: [{ id: "CONFIRM", verdict: "pass", observed: "passed checks", claims:[testClaim(store,m)] }],
     notes: [
       {
         feature: feature.id,
@@ -1360,7 +1369,7 @@ test("the orchestrator can review a legacy partial in parallel before adoption a
   assert.equal((await submitOrder(reopened,order)).id,baseOrder.id);
   t.mock.method(Agent.prototype,"ask",async (prompt:string)=>{
     assert.match(prompt,/saved checkpoint/);
-    return {summary:"Reviewed the saved patch",defects:[],coverageNotes:[]};
+    return {summary:"Reviewed the saved patch",defects:[],coverageNotes:[],claims:[{assertion:"CONFIRM",claim:"The candidate contains the saved checkpoint",method:"inspection",source:"candidate_diff",quote:"// saved checkpoint",verdict:"pass",observation:"The saved line appears in the candidate diff."}]};
   });
   await advanceWorkflow(reopened);
   const checked=store.read(),sha=checked.reports[0].candidate;
@@ -1379,4 +1388,61 @@ test("the orchestrator can review a legacy partial in parallel before adoption a
   assert.equal((await perform(store,{action:"finish",reason:"Both proofs match"})).stage,"complete");
   assert.equal((await submitOrder(reopened,order)).id,baseOrder.id);
   assert.equal(store.events().filter(e=>e.kind==="assignment_receipt").length,2);
+});
+
+test("source receipts survive restart, reject changed input and invalidate stale scrutiny", async t => {
+  const {store, m, home} = setup(t);
+  m.approved = m.revision;
+  m.stage = "orchestrate";
+  const checked = testClaim(store, m);
+  const report: Report = {
+    role: "scrutiny", session: "s", revision: m.revision, candidate: m.head, milestone: 0,
+    sourceVersion: sourceVersion(m),
+    results: [{id: "CONFIRM", verdict: "pass", observed: "verified", claims: [checked]}],
+  };
+  m.reports = [report, {...report, role:"browser", session:"b"}];
+  store.persist(m, "test_reports");
+  verifyEvidence(m);
+  const input = {name:"observer", origin:"independent sensor export", json:' [1,2] \n'};
+  const source = await attachSource(store, m.revision, input);
+  const fresh = new Store(home);
+  t.after(() => fresh.close());
+  assert.deepEqual(await attachSource(fresh, m.revision, input), source);
+  await assert.rejects(attachSource(fresh, m.revision, {...input,json:"[]"}), /immutable/);
+  await assert.rejects(attachSource(fresh, "old", input), /revision/);
+  assert.equal(fresh.events().filter(e=>e.kind==="review_source_attached").length, 1);
+  assert.throws(()=>verifyEvidence(fresh.read()), /source-backed/);
+  const viewed = await perform(store, {action:"inspect_source",name:"observer",offset:0,reason:"Audit raw bytes"});
+  assert.equal(viewed.head, m.head);
+  const page = store.events().findLast(e=>e.kind==="workflow_result")!.data;
+  assert.deepEqual([page.digest,page.excerpt,page.nextOffset], [source.digest,input.json,null]);
+});
+
+test("scrutiny recomputes across records and leaves missing evidence or coverage inconclusive", async t => {
+  if (spawnSync("bwrap",["--unshare-user","--ro-bind","/","/","--","/bin/true"]).status!==0)
+    return t.skip("requires Bubblewrap");
+  const {store,m} = setup(t);
+  m.approved=m.revision;
+  m.stage="orchestrate";
+  store.persist(m,"approved");
+  const local={candidate_diff:"+three unmatched",project_check:"exit 0"};
+  const check={assertion:"CONFIRM",claim:"Three orders had no receipt",method:"records" as const,sources:["orders","receipts"],
+    expected:3,compute:"const seen=new Set(sources.receipts); sources.orders.filter(o=>!o.ids.some(id=>seen.has(id))).length"};
+  await attachSource(store,m.revision,{name:"orders",origin:"client ledger",json:JSON.stringify([{ids:["a","b"]},{ids:["a"]},{ids:[]}])});
+  assert.equal(checkClaim(store,store.read(),"q",check,local).verdict,"inconclusive");
+  await attachSource(store,m.revision,{name:"receipts",origin:"server ledger",json:'["a","b"]'});
+  const current=store.read();
+  const wrong=checkClaim(store,current,"q",check,local);
+  assert.equal(wrong.verdict,"fail",wrong.observed);
+  assert.equal(wrong.sources.length,2);
+  assert.match(wrong.observed,/Observed 1, claimed 3/);
+  const right=checkClaim(store,current,"q",{...check,expected:1,compute:check.compute.replace("; sources.orders","; return sources.orders")},local);
+  assert.equal(right.verdict,"pass");
+  const unused=checkClaim(store,current,"q",{...check,compute:"return 3"},local);
+  assert.equal(unused.verdict,"inconclusive");
+  const absent=checkClaim(store,current,"q",{assertion:"CONFIRM",claim:"Test succeeded",method:"inspection",source:"project_check",quote:"test succeeded",verdict:"pass",observation:"OK"},local);
+  assert.equal(absent.verdict,"inconclusive");
+  const results: Report["results"] = [{id:"none",verdict:"pass",observed:"exit 0"},{id:"mixed",verdict:"pass",observed:"exit 0",claims:[wrong,absent]}];
+  summarizeClaims(results);
+  assert.deepEqual(results.map(r=>r.verdict),["inconclusive","fail"]);
 });

@@ -1,3 +1,4 @@
+import { readSource, sourcesFor, sourceVersion } from "./review-evidence.ts";
 import { randomUUID } from "node:crypto";
 import { join } from "node:path";
 import { z } from "zod";
@@ -63,6 +64,7 @@ export const workflowChoice = z.discriminatedUnion("action", [
     start_line: z.number().int().positive(),
     ...reason,
   }),
+  z.object({ action: z.literal("inspect_source"), name: text, offset: z.number().int().nonnegative(), ...reason }),
   z.object({ action: z.literal("adopt"), target: text, ...reason }),
   z.object({ action: z.literal("repair"), feature: featureSchema, ...reason }),
   z.object({
@@ -232,6 +234,7 @@ export function workflowView(store: Store, m: Mission) {
         exitCode: c.exitCode,
       })),
     })),
+    independentSources: sourcesFor(m),
     reports: m.reports.filter(
       (r) => r.revision === m.revision && r.milestone === m.milestone,
     ),
@@ -369,6 +372,9 @@ export function verifyEvidence(m: Mission) {
   for (const role of ["scrutiny", validationRole(m)] as const) {
     const r = currentReport(m, role);
     if (!r) throw Error("Missing " + role + " on " + m.head);
+    if (role === "scrutiny" && (r.sourceVersion !== sourceVersion(m) ||
+        r.results.some(x => !x.claims?.length || x.claims.some(c => c.verdict !== "pass"))))
+      throw Error("Current source-backed scrutiny is required for sign-off");
     const lastFailure = m.reports.findLastIndex(
       (prior) =>
         prior.revision === m.revision &&
@@ -579,6 +585,17 @@ async function execute(store: Store, m: Mission, order: Order) {
     recoverPrepared(store);
     return;
   }
+  if (c.action === "inspect_source") {
+    const source = sourcesFor(m).find(s => s.name === c.name);
+    if (!source) throw Error("Unknown independent source");
+    const data = readSource(store, source);
+    const excerpt = data.slice(c.offset, c.offset + 8000);
+    delete m.order;
+    store.persist(m, "workflow_result", {id: order.id, revision: m.revision, action: c.action,
+      name: source.name, digest: source.digest, offset: c.offset, excerpt,
+      nextOffset: c.offset + excerpt.length < data.length ? c.offset + excerpt.length : null});
+    return;
+  }
   if (c.action === "inspect") {
     const h = resolveTarget(store, m, c.target),
       candidate = h?.candidate ?? m.head;
@@ -722,7 +739,7 @@ export async function advanceWorkflow(
         store,
         m,
         "orchestrator",
-        "You own this mission. Decide what to do from the brief, worker artifacts, prior decisions and independent evidence. A saved checkpoint is available for independent review regardless of its worker outcome. Review takes a handoff session or commit. Adopt selects working head. Work delegates a scoped feature. Finish requires adoption and both passing validators. Use ask_operator only when you need human input.",
+        "You own this mission. Decide what to do from the brief, worker artifacts, prior decisions and independent evidence. A saved checkpoint is available for independent review regardless of its worker outcome. Review takes a handoff session or commit. Adopt selects working head. Work delegates a scoped feature. Finish requires adoption and both passing validators. Inspect the claim receipts and missing evidence. Use inspect_source to read any attached primary record by name and character offset. You may seek primary records, narrow unsupported conclusions through a worker, or request further review. Use ask_operator only when you need human input.",
       );
       let choice: WorkflowChoice;
       try {

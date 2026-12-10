@@ -1,3 +1,4 @@
+import { checkClaim, claimCheck, claimInstructions, sourcesFor, sourceVersion, summarizeClaims } from "./review-evidence.ts";
 import { z } from "zod";
 import { randomUUID } from "node:crypto";
 import { existsSync, mkdirSync, unlinkSync, writeFileSync } from "node:fs";
@@ -558,6 +559,7 @@ export async function scrutinize(
     verdict: check.exitCode ? "fail" : "pass",
     observed: "Independent check exited " + check.exitCode,
   }));
+  const projectCheck = JSON.stringify(check.command) + "\nexit " + check.exitCode + "\n" + check.output.slice(-2500);
   const cumulative = git(work, "diff", m.base, m.head, "--");
   const sections = reviewSections(cumulative);
   for (const h of m.handoffs.filter(
@@ -570,7 +572,7 @@ export async function scrutinize(
         store,
         m,
         "scrutiny",
-        "Independently review the feature and the cumulative change on the current candidate. A defect requires concrete code evidence that the product behaves incorrectly. Include the affected file and input. Record suggestions for additional tests in coverageNotes. An independent black-box validator exercises end-user flows. The worker suite need not duplicate that validator. Historical issues fixed later are resolved.",
+        "Independently review the feature and the cumulative change on the current candidate. A defect requires concrete code evidence that the product behaves incorrectly. Include the affected file and input. Record suggestions for additional tests in coverageNotes. An independent black-box validator exercises end-user flows. The worker suite need not duplicate that validator. Historical issues fixed later are resolved. " + claimInstructions,
       );
       const review = await reviewer.ask(
         JSON.stringify({
@@ -581,7 +583,7 @@ export async function scrutinize(
             sections.length === 1 && changes.length <= 48_000
               ? changes
               : undefined,
-          cumulative: part.source,
+          candidate_diff: part.source,
           scope:
             sections.length > 1
               ? {
@@ -607,16 +609,44 @@ export async function scrutinize(
           tests: h.tests,
           fixture: fixture ? files(work, [fixture.module]) : undefined,
           skillFeedback: h.skillFeedback,
-          checks: check.output.slice(-2500),
+          project_check: projectCheck,
+          independentSources: sourcesFor(m),
         }),
         z.object({
           summary: z.string(),
+          claims: z.array(claimCheck),
           coverageNotes: z.array(z.string()),
           defects: z.array(
             z.object({ id: z.string(), finding: z.string().min(1) }),
           ),
         }),
       );
+      const local = { candidate_diff: part.source, project_check: projectCheck };
+      const receipts = review.claims.map(check => {
+        if (!outcomes.some(out => out.id === check.assertion))
+          throw Error("Reviewer cited an unknown claim assertion");
+        return checkClaim(store, m, reviewer.id, check, local);
+      });
+      const broken = receipts.filter(r => r.verdict === "inconclusive" && r.check.method !== "unverified");
+      if (broken.length) {
+        store.event("claim_checks_inconclusive", {session, reviewer:reviewer.id, receipts:broken});
+        try {
+          const retry = await reviewer.ask(
+            "These independent checks could not run as written. For each listed claim, keep the same assertion and claim text. Correct the check using the available primary sources or explicitly name the missing evidence using method unverified. Never assume that the worker's conclusion is accurate. " +
+              JSON.stringify(broken), z.object({claims:z.array(claimCheck)}));
+          for (const original of broken) {
+            const replacement = retry.claims.find(c => c.assertion === original.check.assertion && c.claim === original.claim);
+            if (replacement && (original.check.method !== "records" || replacement.method !== "inspection"))
+              receipts[receipts.indexOf(original)] = checkClaim(store, m, reviewer.id, replacement, local);
+          }
+        } catch (error) {
+          store.event("claim_check_retry_unavailable", {session, reviewer:reviewer.id, reason:String(error)});
+        }
+      }
+      for (const receipt of receipts) {
+        const out = outcomes.find(x => x.id === receipt.check.assertion)!;
+        (out.claims ??= []).push(receipt);
+      }
       for (const defect of review.defects) {
         const out = outcomes.find((x) => x.id === defect.id);
         if (!out) throw new Error("Reviewer cited an unknown assertion");
@@ -640,8 +670,10 @@ export async function scrutinize(
       });
     }
   }
+  summarizeClaims(outcomes);
   return {
     role: "scrutiny",
+    sourceVersion: sourceVersion(m),
     notes,
     session,
     revision: m.revision,
