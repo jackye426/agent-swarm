@@ -136,7 +136,7 @@ export async function workFeature(
     store,
     m,
     "worker",
-    "Implement only your assigned feature using the provided file and check tools. Write tests first. Treat previously passing behaviors as obligations.",
+    "You are the implementation worker. The mission brief describes the orchestrator’s objective; your feature and assignment describe your work. Write tests first and preserve passing behaviors. Return your handoff with the edits in your checkout. The runner then creates the candidate commit, and the orchestrator arranges independent review.",
   );
   if (instruction) agent.messages[0].content += "\nMission Control assignment: " + instruction;
   if (m.approved && activeWorker(store,attempt)?.id === attempt) {
