@@ -13,6 +13,8 @@ import {
 import { join, resolve } from "node:path";
 import { tmpdir } from "node:os";
 import { attachSource, checkClaim, sourceVersion, summarizeClaims } from "../src/review-evidence.ts";
+import { responseInput, chatMessages } from "../src/plan-response.ts";
+import { WorkerShell } from "../src/worker-shell.ts";
 import { Agent } from "../src/agent.ts";
 import { restoreRegression, restoreRetry } from "../src/retry.ts";
 import { advanceDelegatedMission, enableDelegation } from "../src/delegation.ts";
@@ -1445,4 +1447,81 @@ test("scrutiny recomputes across records and leaves missing evidence or coverage
   const results: Report["results"] = [{id:"none",verdict:"pass",observed:"exit 0"},{id:"mixed",verdict:"pass",observed:"exit 0",claims:[wrong,absent]}];
   summarizeClaims(results);
   assert.deepEqual(results.map(r=>r.verdict),["inconclusive","fail"]);
+});
+
+test("worker Bash reads the repository and restores only assignment edits after a restart", (t) => {
+  if (
+    spawnSync("bwrap", [
+      "--unshare-user",
+      "--ro-bind",
+      "/",
+      "/",
+      "--",
+      "/bin/true",
+    ]).status !== 0
+  )
+    return t.skip("requires a working Bubblewrap sandbox");
+  const { store, m, home } = setup(t);
+  const work = checkout(home, m.head);
+  const shell = (attempt: string) =>
+    new WorkerShell(store, m, work, feature, attempt, randomUUID());
+  const original = readFileSync(join(work, "booking.mjs"), "utf8");
+  const first = shell("assignment");
+  assert.equal(first.run("git rev-parse HEAD").output.trim(), m.head);
+  const write = first.run(
+    "cat booking.mjs && echo '// resumed edit' >> booking.mjs && touch scratch.txt && git diff -- booking.mjs",
+  );
+  assert.equal(write.exitCode, 0);
+  assert.ok(write.output.includes(original.trim()));
+  assert.match(write.output, /\+\/\/ resumed edit/);
+  assert.deepEqual(write.changed, ["booking.mjs"]);
+  assert.equal(
+    first.run("test ! -e scratch.txt && git diff --exit-code -- booking.mjs")
+      .exitCode,
+    1,
+  );
+  checkout(home, m.head);
+  shell("other assignment").restore();
+  assert.equal(readFileSync(join(work, "booking.mjs"), "utf8"), original);
+  const fresh = shell("assignment");
+  fresh.restore();
+  assert.match(readFileSync(join(work, "booking.mjs"), "utf8"), /resumed edit/);
+  assert.equal(
+    fresh.run("test ! -e scratch.txt && grep -q 'resumed edit' booking.mjs")
+      .exitCode,
+    0,
+  );
+});
+
+test("both model routes associate Bash output with its original tool call", () => {
+  const call = {
+    id: "call_worker",
+    name: "bash",
+    arguments: JSON.stringify({ command: "git status" }),
+  };
+  const content = JSON.stringify({ exitCode: 0, output: "clean" });
+  const tool = { role: "tool" as const, call, content };
+  assert.deepEqual(responseInput([tool]), [
+    {
+      type: "function_call",
+      call_id: call.id,
+      name: call.name,
+      arguments: call.arguments,
+    },
+    { type: "function_call_output", call_id: call.id, output: content },
+  ]);
+  assert.deepEqual(chatMessages([tool]), [
+    {
+      role: "assistant",
+      content: null,
+      tool_calls: [
+        {
+          id: call.id,
+          type: "function",
+          function: { name: call.name, arguments: call.arguments },
+        },
+      ],
+    },
+    { role: "tool", tool_call_id: call.id, content },
+  ]);
 });

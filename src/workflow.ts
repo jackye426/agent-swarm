@@ -1,8 +1,8 @@
-import { readSource, sourcesFor, sourceVersion } from "./review-evidence.ts";
+import { saveSource, readSource, sourcesFor, sourceVersion } from "./review-evidence.ts";
 import { randomUUID } from "node:crypto";
 import { join } from "node:path";
 import { z } from "zod";
-import { Agent } from "./agent.ts";
+import { mainOrchestrator } from "./main-orchestrator.ts";
 import { checkout, git, gitRaw } from "./git.ts";
 import { applySavedPatch } from "./retry.ts";
 import {
@@ -64,6 +64,7 @@ export const workflowChoice = z.discriminatedUnion("action", [
     start_line: z.number().int().positive(),
     ...reason,
   }),
+  z.object({ action: z.literal("attach_source"), path: text, name: text, ...reason }),
   z.object({ action: z.literal("inspect_source"), name: text, offset: z.number().int().nonnegative(), ...reason }),
   z.object({ action: z.literal("adopt"), target: text, ...reason }),
   z.object({ action: z.literal("repair"), feature: featureSchema, ...reason }),
@@ -241,6 +242,13 @@ export function workflowView(store: Store, m: Mission) {
     findings: (m.findings ?? []).filter(
       (f) => f.revision === m.revision && f.milestone === m.milestone,
     ),
+    messageInspections: store.db
+      .prepare(
+        "SELECT data FROM events WHERE kind='conversation_inspection' AND json_extract(data,'$.revision')=? ORDER BY seq DESC LIMIT 8",
+      )
+      .all(m.revision)
+      .reverse()
+      .map((r) => JSON.parse(String(r.data))),
     conversation: missionMessages(store, m.revision).slice(-20),
     pending: m.order,
     history: store.db
@@ -485,14 +493,23 @@ function applyReceipt(m: Mission, r: TaskReceipt, id: string) {
     data: r.handoff,
   };
 }
+function activeOrderState(store: Store, order: Order) {
+  const m = store.read();
+  if (m.order?.id !== order.id || m.revision !== order.revision)
+    throw Error("Assignment was superseded");
+  return m;
+}
 async function execute(store: Store, m: Mission, order: Order) {
   const c = order.choice;
   if (c.action === "work" || c.action === "review") {
     const r = await runTask(store, m, c, m.assignment!);
-    const event = applyReceipt(m, r, order.id);
-    delete m.order;
-    delete m.assignment;
-    store.persist(m, event.kind, event.data);
+    store.transaction(() => {
+      m = activeOrderState(store,order);
+      const event = applyReceipt(m, r, order.id);
+      delete m.order;
+      delete m.assignment;
+      store.persist(m, event.kind, event.data);
+    });
     return;
   }
   if (c.action === "parallel") {
@@ -538,17 +555,20 @@ async function execute(store: Store, m: Mission, order: Order) {
         return receipt;
       }),
     );
-    const events = receipts.map((r, i) => {
-      if (r.status === "rejected") throw r.reason;
-      return applyReceipt(m, r.value, order.assignments![i].id);
+    store.transaction(() => {
+      m = activeOrderState(store,order);
+      const events = receipts.map((r, i) => {
+        if (r.status === "rejected") throw r.reason;
+        return applyReceipt(m, r.value, order.assignments![i].id);
+      });
+      delete m.order;
+      store.persist(
+        m,
+        "workflow_result",
+        { id: order.id, revision: m.revision, action: c.action },
+        events,
+      );
     });
-    delete m.order;
-    store.persist(
-      m,
-      "workflow_result",
-      { id: order.id, revision: m.revision, action: c.action },
-      events,
-    );
     return;
   }
   if (c.action === "adopt" || c.action === "integrate") {
@@ -583,6 +603,30 @@ async function execute(store: Store, m: Mission, order: Order) {
     delete m.assignment;
     store.prepare(m, h);
     recoverPrepared(store);
+    return;
+  }
+  if (c.action === "attach_source") {
+    const bare = join(store.dir, "repo.git");
+    if (
+      [...m.project.productFiles, ...m.project.testFiles].includes(c.path) ||
+      !repositoryInventory(bare, { ...m, head: m.base }, true).includes(c.path)
+    )
+      throw Error("Source must be in the approved base inventory");
+    const json = gitRaw(bare, "show", m.base + ":" + c.path);
+    const proof = saveSource(store, m, m.revision, {
+      name: c.name,
+      origin: m.base + ":" + c.path,
+      json,
+    });
+    delete m.order;
+    store.persist(m, "workflow_result", {
+      id: order.id,
+      revision: m.revision,
+      action: c.action,
+      name: c.name,
+      path: c.path,
+      digest: proof.digest,
+    });
     return;
   }
   if (c.action === "inspect_source") {
@@ -678,9 +722,15 @@ export async function advanceWorkflow(
   version?: number,
   assignmentId?: string,
 ) {
+  const snapshot=store.read(), kind=snapshot.order?.choice.action;
+  const executing=kind==="work"||kind==="review"||kind==="parallel"||(!kind && !!snapshot.assignment);
+  const scheduled=snapshot.order?.id??snapshot.assignment?.id;
+  // Keep assignment execution exclusive across retries without holding dispatch
+  // or mailbox ownership while an agent works or waits for a reply.
   return store.exclusive(async () => {
     recoverPrepared(store);
     const m = store.read();
+    if((m.order?.id??m.assignment?.id)!==scheduled)return m;
     if (
       (version !== undefined && version !== m.version) ||
       m.paused ||
@@ -735,12 +785,7 @@ export async function advanceWorkflow(
     if (!m.order) {
       if (m.client && m.delegation?.revision !== m.revision)
         throw Error("Mission Control must supply its next decision");
-      const agent = new Agent(
-        store,
-        m,
-        "orchestrator",
-        "You own this mission. Decide what to do from the brief, worker artifacts, prior decisions and independent evidence. A saved checkpoint is available for independent review regardless of its worker outcome. Review takes a handoff session or commit. Adopt selects working head. Work delegates a scoped feature. Finish requires adoption and both passing validators. Inspect the claim receipts and missing evidence. Use inspect_source to read any attached primary record by name and character offset. You may seek primary records, narrow unsupported conclusions through a worker, or request further review. Use ask_operator only when you need human input.",
-      );
+      const agent = mainOrchestrator(store,m);
       let choice: WorkflowChoice;
       try {
         ({ choice } = await agent.ask(
@@ -807,5 +852,5 @@ export async function advanceWorkflow(
       });
     }
     return store.read();
-  });
+  },executing?"execution":"dispatch");
 }

@@ -22,10 +22,10 @@ export class Store {
       CREATE TABLE signal (name TEXT PRIMARY KEY);
     `);
   }
-  async exclusive<T>(fn: () => Promise<T>): Promise<T> {
+  async exclusive<T>(fn: () => Promise<T>, lease:"dispatch"|"execution"="dispatch"): Promise<T> {
     // Separate database: the exclusive dispatch lease survives intermediate evidence commits.
     // The kernel releases the SQLite lock if the runner dies.
-    const lock = new DatabaseSync(join(this.dir, "dispatch.sqlite"));
+    const lock = new DatabaseSync(join(this.dir, lease+".sqlite"));
     try {
       try {
         lock.exec("BEGIN IMMEDIATE");
@@ -38,6 +38,7 @@ export class Store {
     }
   }
   transaction(fn: () => void) {
+    if (this.db.isTransaction) return fn();
     this.db.exec("BEGIN IMMEDIATE");
     try {
       fn();

@@ -11,7 +11,7 @@ export function runProjectCheck(work: string, project: Project): CommandResult {
 export function isolated(
   work: string,
   command: string[],
-  options: { browser?: boolean; cli?: boolean; input?: string } = {},
+  options: { browser?: boolean; cli?: boolean; shell?:boolean; input?: string } = {},
 ): CommandResult {
   if (process.platform !== "linux")
     throw new Error("The local execution adapter needs Linux with bubblewrap");
@@ -108,7 +108,7 @@ export function isolated(
     encoding: "utf8",
     timeout: options.browser ? 60_000 : 35_000,
     killSignal: "SIGKILL",
-    maxBuffer: options.browser ? 12 * 1024 * 1024 : 512 * 1024,
+    maxBuffer: options.browser || options.shell ? 12 * 1024 * 1024 : 512 * 1024,
     env: { PATH: process.env.PATH },
   });
   if (result.error || result.signal)
@@ -122,7 +122,7 @@ export function isolated(
     command,
     exitCode: result.status ?? 1,
     output:
-      (options.browser || options.cli) && result.status === 0
+      (options.browser || options.cli || options.shell) && result.status === 0
         ? result.stdout
         : (result.stdout + result.stderr).slice(-16_000),
   };

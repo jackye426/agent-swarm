@@ -5,8 +5,9 @@ import { existsSync, mkdirSync, unlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { Agent } from "./agent.ts";
 import { activeWorker } from "./mission-messages.ts";
+import { WorkerShell } from "./worker-shell.ts";
 import { WorkerConversation } from "./worker-conversation.ts";
-import { git, readText, safePath, writeText } from "./git.ts";
+import { git, gitRaw, readText, safePath, writeText } from "./git.ts";
 import { checkRetryBase, reproducedRegression, restoreRegression, restoreRetry } from "./retry.ts";
 import {
   placeNodeTests,
@@ -169,10 +170,118 @@ export async function workFeature(
     throw new Error(
       "Worker baseline check failed: " + baseline.output.slice(-600),
     );
-  const accepted = files(work, feature.files);
-  const acceptedTests = files(work, p.testFiles);
   const retry = restoreRetry(store, m, work, feature);
   const checkpoint = restoreRegression(store, m, work, feature, attempt);
+  if (agent.channel) {
+    agent.shell = new WorkerShell(store, m, work, feature, attempt, agent.id);
+    agent.shell.restore();
+    let prompt =
+      "Use Bash to complete this assignment in the checkout. Search and read any repository files, write a regression test and implement the assigned change, run focused checks and inspect the diff. Work in the Bash working directory. Changes to assigned product and test paths persist after every command; other scratch files are temporary. Mission Control receives your messages directly. Send questions or updates whenever useful. The factory will commit your actual files and independently review them. Return your handoff when ready, or return handoff:null to select the structured test/edit interface." +
+      "\n" +
+      JSON.stringify({
+        brief: m.brief,
+        feature,
+        assignment: instruction,
+        contract: m.contract,
+        testFiles: p.testFiles,
+        check: p.check,
+        cliCases: p.cliCases,
+        skillFile: p.skills[feature.skill],
+        priorAttempt: retry?.remaining,
+        findings: feature.fixFor
+          ? m.reports
+              .filter((r) => r.candidate === feature.fixFor)
+              .map((r) => r.results)
+          : undefined,
+      });
+    const commands = [baseline];
+    for (;;) {
+      const { handoff } = await agent.ask(
+        prompt,
+        z.object({ handoff: handoffSchema.nullable() }),
+      );
+      if (!handoff) break;
+      const checked = runProjectCheck(work, p);
+      commands.push(checked);
+      store.event("worker_check", {
+        session: agent.id,
+        feature: feature.id,
+        ...checked,
+      });
+      const paths = [...new Set([...feature.files, ...p.testFiles])].filter(
+        (path) =>
+          existsSync(safePath(work, path)) ||
+          !!git(work, "ls-files", "--", path),
+      );
+      if (paths.length) git(work, "add", "-A", "--", ...paths);
+      const changed = git(work, "diff", "--cached", "--name-only", "-z")
+        .split("\0")
+        .filter(Boolean);
+      const result = {
+        ...handoff,
+        mission: m.id,
+        feature,
+        milestone: m.milestone,
+        revision: m.revision,
+        base: m.head,
+        candidate: m.head,
+        session: agent.id,
+        attempt,
+        commands,
+        tests: changed.filter((path) => p.testFiles.includes(path)),
+      };
+      if (
+        handoff.outcome !== "success" ||
+        handoff.remaining.length ||
+        handoff.issues.some((i) => i.severity === "blocking")
+      ) {
+        if (paths.length) git(work, "reset", "-q", "HEAD", "--", ...paths);
+        throw new IncompleteWork(result);
+      }
+      if (checked.exitCode || !changed.length) {
+        prompt =
+          "Your checkout is not ready for handoff. Use Bash to finish the assignment or report incomplete work. " +
+          JSON.stringify({ changed, checked });
+        continue;
+      }
+      if (!agent.channel.finish()) {
+        prompt = "Read the new mission conversation before handing off.";
+        continue;
+      }
+      git(
+        work,
+        "commit",
+        "-qm",
+        feature.id + ": " + feature.description.slice(0, 100),
+      );
+      result.candidate = git(work, "rev-parse", "HEAD");
+      return result;
+    }
+  }
+  // Retry and shell checkpoints may already have modified this checkout.
+  // Structured replacements must still resolve against the accepted commit.
+  const acceptedFiles = (paths: string[]) => {
+    const tracked = new Set(
+      gitRaw(
+        work,
+        "ls-tree",
+        "-r",
+        "-z",
+        "--name-only",
+        m.head,
+        "--",
+        ...paths,
+      ).split("\0"),
+    );
+    return Object.fromEntries(
+      paths.map((path) => [
+        path,
+        tracked.has(path) ? gitRaw(work, "show", m.head + ":" + path) : "",
+      ]),
+    );
+  };
+  const accepted = acceptedFiles(feature.files);
+  const acceptedTests = acceptedFiles(p.testFiles);
   const existing = files(work, [
     ...readableModules,
     ...p.testFiles,

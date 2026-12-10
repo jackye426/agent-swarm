@@ -23,6 +23,7 @@ import { git } from "../src/git.ts";
 import { missionHttp } from "../src/mcp.ts";
 import { initialize, proposalDigest, step } from "../src/mission.ts";
 import { missionMessages, openQuestions } from "../src/mission-messages.ts";
+import { mainOrchestrator } from "../src/main-orchestrator.ts";
 import { PluginRunner } from "../src/plugin-runner.ts";
 import { QuestionEvents, questionEvent } from "../src/question-events.ts";
 import type { DispatchRole } from "../src/types.ts";
@@ -123,32 +124,49 @@ test(
         if (!tools) {
           const info = JSON.parse(
             prompts
-              .findLast((p) => p.includes('"replyRequired"'))!
+              .findLast(
+                (p) =>
+                  p.includes('"replyRequired"') && p.includes('"conversation"'),
+              )!
               .split("\nResponse schema:")[0],
+          );
+          assert.ok(
+            info.history.some(
+              (event: { excerpt?: string }) =>
+                event.excerpt === "prior evidence from the main mission",
+            ),
           );
           const history: Item[] = info.conversation;
           const question = history.find((m) =>
             info.replyRequired.includes(m.id),
           );
-          if (history.length && !restarted) await untilRestart;
+          if (
+            history.some((x) => x.sender === "orchestrator") &&
+            history.some((x) => x.sender === "worker") &&
+            !restarted
+          )
+            await untilRestart;
           const latest = JSON.parse(
             prompts.at(-1)!.split("\nResponse schema:")[0],
           );
           const next =
-            question && !latest.excerpt
+            question &&
+            history.some((x) => x.sender === "orchestrator") &&
+            !latest.excerpt
               ? {
                   action: "inspect",
                   path: "record.mjs",
                   needle: "function toRecord",
                 }
-              : question
+              : question && history.some((x) => x.sender === "orchestrator")
                 ? {
                     action: "send",
                     text: "Keep the supplied ID including its prefix.",
                     reply_to: question.id,
                     request_reply: false,
                   }
-                : info.feature && !history.length
+                : info.feature &&
+                    !history.some((x) => x.sender === "orchestrator")
                   ? {
                       action: "send",
                       text: "Which behavior are you testing?",
@@ -164,7 +182,12 @@ test(
           const proactive = history.find(
             (m) => m.text === "Which behavior are you testing?",
           );
-          if (history.length && !restarted) await untilRestart;
+          if (
+            history.some((x) => x.sender === "orchestrator") &&
+            history.some((x) => x.sender === "worker") &&
+            !restarted
+          )
+            await untilRestart;
           if (!history.some((m) => m.text === "How should I store the ID?")) {
             tool = {
               text: "How should I store the ID?",
@@ -190,7 +213,9 @@ test(
               p.includes("\nResponse schema:"),
             )!;
             const item = agents.single;
-            if (task.includes("Design ONE"))
+            if (task.includes("Use Bash to complete"))
+              content = { handoff: null };
+            else if (task.includes("Design ONE"))
               content = {
                 path: item.test,
                 title: "Keep supplied ID",
@@ -270,6 +295,8 @@ test(
     m.delegation = { revision: m.revision };
     m.stage = "worker";
     store.persist(m, "test_approved");
+    const owner = mainOrchestrator(store, m);
+    store.event("workflow_result", {revision: m.revision, action: "inspect", path:"record.mjs", excerpt:"prior evidence from the main mission"});
     const assigned = await assignAgent(
       store,
       m.version,
@@ -325,6 +352,8 @@ test(
       assert.equal((await once(child, "exit"))[0], 0);
       const transcript = missionMessages(store, m.revision);
       assert.equal(transcript.length, 4);
+      assert.ok(transcript.filter(msg => msg.sender === "orchestrator").every(msg => msg.session === owner.id));
+      assert.equal(store.events().filter(e => e.kind === "session_started" && e.data.role === "orchestrator").length, 1);
       assert.ok(transcript.every((msg) => msg.assignment === assigned.id));
       assert.deepEqual(openQuestions(transcript), []);
       assert.ok(
@@ -503,7 +532,7 @@ test(
         const { messages, model } = JSON.parse(
           Buffer.concat(chunks).toString(),
         );
-        const prompt: string = messages.findLast((m: { content: string }) => m.content.includes("\nResponse schema:")).content;
+        const prompt: string = messages.findLast((m: { role:string; content?: string }) => m.role==="user" && m.content?.includes("\nResponse schema:")).content;
         calls.push({
           model,
           keyed: req.headers.authorization === "Bearer test-reviewer",
@@ -547,7 +576,8 @@ test(
           );
           const id = data.feature.id as keyof typeof agents;
           const item = agents[id];
-          if (prompt.includes("Design ONE"))
+          if (prompt.includes("Use Bash to complete")) reply={handoff:null};
+          else if (prompt.includes("Design ONE"))
             reply = {
               path: item.test,
               title: "Observed " + id,

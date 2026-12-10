@@ -316,7 +316,7 @@ export class QuestionEvents {
       const workers=m.assignment?.role==="worker"?[m.assignment.id]:m.order?.assignments?.filter(a=>a.role==="worker").map(a=>a.id)??[];
       const row = observation ? store.db.prepare(`
         SELECT seq,at,kind,data FROM events WHERE seq>? AND json_extract(data,'$.revision')=?
-        AND kind IN ('handoff_saved','incomplete_handoff','worker_accepted','validation','workflow_error','workflow_result')
+        AND (kind IN ('handoff_saved','incomplete_handoff','worker_accepted','validation','workflow_error','workflow_result') OR (kind='mission_message' AND json_extract(data,'$.sender')='worker' AND json_extract(data,'$.request_reply')=0))
         ORDER BY seq LIMIT 1`).get(sub.cursor,m.approved) : workers.length ?
         store.db.prepare(`SELECT q.seq,q.at,q.kind,q.data FROM events q
         WHERE q.kind='mission_message' AND q.seq>? AND json_extract(q.data,'$.sender')='worker'

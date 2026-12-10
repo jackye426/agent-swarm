@@ -1,0 +1,209 @@
+import { spawn } from "node:child_process";
+import { randomUUID } from "node:crypto";
+import { DatabaseSync } from "node:sqlite";
+import { join } from "node:path";
+import { z } from "zod";
+import { Store } from "./store.ts";
+import {
+  missionMessages,
+  openQuestions,
+  postMessage,
+  messageBody,
+} from "./mission-messages.ts";
+import { mainOrchestrator } from "./main-orchestrator.ts";
+import { workflowView } from "./workflow.ts";
+import { gitRaw } from "./git.ts";
+import { repositoryInventory } from "./mission.ts";
+import type { Assignment, Mission } from "./types.ts";
+
+function assignments(m: Mission) {
+  return (m.order?.assignments ?? (m.assignment ? [m.assignment] : [])).filter(
+    (a) => a.role === "worker",
+  );
+}
+function pending(store: Store, m: Mission, a: Assignment) {
+  const row = store.db
+    .prepare(
+      "SELECT max(seq) AS seq FROM events WHERE (kind='dispatch_started' AND json_extract(data,'$.id')=?) OR (kind='mission_message' AND json_extract(data,'$.assignment')=? AND json_extract(data,'$.sender')='worker')",
+    )
+    .get(a.id, a.id);
+  const through = Number(row?.seq ?? 0);
+  const ack = store.db
+    .prepare(
+      "SELECT max(json_extract(data,'$.through')) AS seq FROM events WHERE kind='conversation_reviewed' AND json_extract(data,'$.assignment')=?",
+    )
+    .get(a.id);
+  const closed = store.db
+    .prepare(
+      "SELECT kind FROM events WHERE (kind='worker_conversation_closed' AND json_extract(data,'$.assignment')=?) OR (kind='dispatch_started' AND json_extract(data,'$.id')=?) ORDER BY seq DESC LIMIT 1",
+    )
+    .get(a.id, a.id);
+  return closed?.kind !== "worker_conversation_closed" &&
+    through > Number(ack?.seq ?? 0)
+    ? through
+    : 0;
+}
+export function wakeMain(store: Store, m: Mission) {
+  if (m.client && m.delegation?.revision !== m.revision) return;
+  const child = spawn(process.execPath, [import.meta.filename, store.dir], {
+    stdio: "ignore",
+    detached: true,
+  });
+  child.on("error", (e) =>
+    console.error("Could not wake mission orchestrator", e.message),
+  );
+  child.unref();
+}
+
+async function deliver(
+  store: Store,
+  m: Mission,
+  a: Assignment,
+  through: number,
+) {
+  const main = mainOrchestrator(store, m),
+    history = missionMessages(store, m.revision).filter(
+      (x) => !x.assignment || x.assignment === a.id,
+    );
+  const waiting = openQuestions(history).filter((x) => x.sender === "worker");
+  const view = workflowView(store, m);
+  const feature = [
+    ...m.milestones[m.milestone].features,
+    ...m.corrections,
+  ].find((f) => f.id === a.feature);
+  let prompt = JSON.stringify({
+    ...view,
+    feature,
+    assignment: a,
+    conversation: history,
+    replyRequired: waiting.map((x) => x.id),
+    instruction:
+      "An active assignment or worker message woke you. Reply to an open question directly. You may send progress, a reference, an instruction to investigate, or ask a question. Use continue when no reply is needed.",
+  });
+  const send = messageBody.extend({ action: z.literal("send") });
+  const schema = z.object({
+    next: z.discriminatedUnion("action", [
+      send,
+      z.object({
+        action: z.literal("inspect"),
+        path: z.string(),
+        needle: z.string(),
+      }),
+      z.object({ action: z.literal("continue") }),
+    ]),
+  });
+  for (;;) {
+    const { next } = await main.ask(prompt, schema);
+    const current = store.read();
+    if (
+      !assignments(current).some((worker) => worker.id === a.id) ||
+      !pending(store, current, a)
+    )
+      return;
+    if (next.action === "inspect") {
+      const repo = join(store.dir, "repo.git");
+      const allowed = repositoryInventory(repo, m, true);
+      const source = allowed.includes(next.path)
+        ? gitRaw(repo, "show", a.candidate + ":" + next.path)
+        : "";
+      const offset = source.indexOf(next.needle);
+      const excerpt =
+        source && offset >= 0
+          ? source.slice(Math.max(0, offset - 1000), offset + 4000)
+          : null;
+      store.event("conversation_inspection", {
+        assignment: a.id,
+        revision: m.revision,
+        session: main.id,
+        candidate: a.candidate,
+        path: next.path,
+        needle: next.needle,
+        excerpt,
+      });
+      prompt = JSON.stringify({
+        path: next.path,
+        excerpt,
+        replyRequired: waiting.map((q) => q.id),
+      });
+      continue;
+    }
+    if (next.action === "continue" && waiting.length) {
+      prompt =
+        "An explicit question is awaiting a reply: " + JSON.stringify(waiting);
+      continue;
+    }
+    if (next.action === "send") {
+      const parent =
+        next.reply_to ??
+        (waiting.length === 1 && !next.request_reply ? waiting[0].id : null);
+      if (
+        parent &&
+        !history.some((x) => x.id === parent && x.sender === "worker")
+      ) {
+        prompt =
+          "Choose the actual worker message ID to reply: " +
+          JSON.stringify(history);
+        continue;
+      }
+      postMessage(
+        store,
+        m.revision,
+        a.id,
+        "orchestrator",
+        main.id,
+        randomUUID(),
+        { ...next, reply_to: parent },
+        waiting.some((q) => q.id !== parent) ? undefined : through,
+      );
+    } else
+      store.event("conversation_reviewed", {
+        assignment: a.id,
+        through,
+        session: main.id,
+      });
+    return;
+  }
+}
+async function drain(store: Store) {
+  for (;;) {
+    const lock = new DatabaseSync(join(store.dir, "inbox.sqlite"));
+    try {
+      try {
+        lock.exec("BEGIN IMMEDIATE");
+      } catch (e) {
+        if ((e as { errcode?: number }).errcode === 5) return;
+        throw e;
+      }
+      let m = store.read();
+      for (const a of assignments(m)) {
+        const through = pending(store, m, a);
+        if (through) {
+          try {
+            await deliver(store, m, a, through);
+          } catch (error) {
+            if (pending(store, store.read(), a))
+              store.event("inbox_error", {
+                assignment: a.id,
+                through,
+                reason: String(error),
+              });
+            return;
+          }
+        }
+        m = store.read();
+      }
+    } finally {
+      lock.close();
+    }
+    const state = store.read();
+    if (!assignments(state).some((a) => pending(store, state, a))) return;
+  }
+}
+if (import.meta.main) {
+  const store = new Store(process.argv[2]);
+  try {
+    await drain(store);
+  } finally {
+    store.close();
+  }
+}

@@ -33,11 +33,12 @@ export async function attachSource(
   revision: string,
   input: z.infer<typeof sourceInput>,
 ) {
+  return store.exclusive(async () => saveSource(store,store.read(),revision,input));
+}
+export function saveSource(store:Store,m:Mission,revision:string,input:z.infer<typeof sourceInput>) {
   const { name, origin, json } = sourceInput.parse(input);
   const value = JSON.parse(json);
   const hash = digest(json);
-  return store.exclusive(async () => {
-    const m = store.read();
     if (m.revision !== revision || m.approved !== revision)
       throw Error("Evidence must belong to the approved revision");
     const existing = sourcesFor(m).find((s) => s.name === name);
@@ -50,7 +51,7 @@ export async function attachSource(
       origin,
       digest: hash,
       revision,
-      sample: JSON.stringify(value).slice(0, 1200),
+      sample: JSON.stringify(value, (_key,v)=>Array.isArray(v)?v.slice(0,1):v).slice(0,4000),
     };
     store.db.exec(
       "CREATE TABLE IF NOT EXISTS review_sources (digest TEXT PRIMARY KEY, body TEXT NOT NULL)",
@@ -61,7 +62,6 @@ export async function attachSource(
     (m.reviewSources ??= []).push(source);
     store.persist(m, "review_source_attached", source);
     return source;
-  });
 }
 
 export function readSource(store: Store, source: Source) {
