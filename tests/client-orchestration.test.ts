@@ -17,12 +17,14 @@ import { setTimeout as delay } from "node:timers/promises";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
+import { z } from "zod";
 import { assignAgent, clientView } from "../src/client-orchestration.ts";
 import { git } from "../src/git.ts";
 import { missionHttp } from "../src/mcp.ts";
 import { initialize, proposalDigest, step } from "../src/mission.ts";
 import { missionMessages, openQuestions } from "../src/mission-messages.ts";
 import { PluginRunner } from "../src/plugin-runner.ts";
+import { QuestionEvents, questionEvent } from "../src/question-events.ts";
 import type { DispatchRole } from "../src/types.ts";
 
 const example = join(import.meta.dirname, "../examples/importer");
@@ -492,6 +494,7 @@ test(
       retryVerifier = true;
     const questionId = randomUUID();
     let workerAsked = false;
+    let workerReceivedAnswer = false;
     const modelUrl = await listen(
       t,
       createServer(async (req, res) => {
@@ -522,6 +525,7 @@ test(
             coverageNotes: [],
           };
         } else {
+          if (workerAsked && JSON.stringify(messages).includes("Keep the prefix.")) workerReceivedAnswer = true;
           if (!workerAsked && JSON.stringify(messages).includes(questionId)) {
             workerAsked = true;
             res.setHeader("content-type", "application/json");
@@ -733,6 +737,31 @@ test(
       call("dispatch_agent", args("worker", "unknown")),
       /eligible/,
     );
+    runner.questions.close();
+    runner.questions = new QuestionEvents(runner.index, id => runner.open(id), async (_url, _headers, body) => {
+      const event = JSON.parse(body);
+      if (event.type === "verification") return { status: 200, body: JSON.stringify({ challenge: event.challenge }) };
+      try {
+        const { assignment_id, message_id, reply_request_id } = event.data;
+        const exchange = runner.readMessages(mission_id, revision, 0).messages;
+        assert.equal(exchange.length, 2);
+        assert.equal(exchange[1].reply_to, questionId);
+        assert.equal(exchange[1].id, message_id);
+        assert.equal(exchange[1].assignment, assignment_id);
+        const page = await http.callTool({name:"read_mission_messages", arguments:{...fixed, after:exchange[0].seq}});
+        assert.deepEqual(page.structuredContent, { messages: [exchange[1]] });
+        assert.equal((await call("get_mission", { mission_id })).conversation.open_questions[0].id, message_id);
+        await call("send_mission_message", { ...fixed, assignment_id, request_id: reply_request_id,
+          text: "Keep the prefix.", reply_to: message_id, request_reply: false });
+        worker.emit("answered");
+        return {status: 202, body: ""};
+      } catch (error) {
+        worker.emit("error", error);
+        return {status: 422, body: ""};
+      }
+    });
+    await http.request({ method: "events/subscribe", params: { name: questionEvent, arguments: { mission_id },
+      delivery: {mode: "webhook", url: "https://example.org/mission-control", secret: "whsec_" + Buffer.alloc(32, 1).toString("base64")} } }, z.object({id: z.string()}));
     const first = args("worker", "batch");
     const receipt = await call("dispatch_agent", first);
     await started;
@@ -747,18 +776,11 @@ test(
     await call("send_mission_message", contact);
     await assert.rejects(call("send_mission_message", { ...contact, text: "A conflicting resend." }), /different message/);
     await assert.rejects(call("send_mission_message", { ...contact, request_id: randomUUID(), assignment_id: randomUUID() }), /no longer active/);
+    const answered = once(worker, "answered");
     worker.emit("finish");
-    for (let i = 0; i < 200 && runner.readMessages(mission_id, revision, 0).messages.length < 2; i++) await delay(25);
-    const exchange = runner.readMessages(mission_id, revision, 0).messages;
-    assert.equal(exchange.length, 2);
-    assert.equal(exchange[1].reply_to, questionId);
-    assert.equal(exchange[1].assignment, receipt.assignment!.id);
-    const page = await client.callTool({name:"read_mission_messages", arguments:{...fixed, after:exchange[0].seq}});
-    assert.deepEqual(page.structuredContent, { messages: [exchange[1]] });
-    assert.equal((await call("get_mission", { mission_id })).conversation.open_questions[0].id, exchange[1].id);
-    await call("send_mission_message", { ...contact, assignment_id: undefined, request_id: randomUUID(), text: "Keep the prefix.",
-      reply_to: exchange[1].id, request_reply: false });
+    await answered;
     state = await waitFor(receipt.assignment!.id);
+    assert.equal(workerReceivedAnswer, true);
     assert.equal(state.result.outcome, "partial");
     assert.equal(state.stage, "triage");
     assert.equal(state.result.candidate, draft.commit);

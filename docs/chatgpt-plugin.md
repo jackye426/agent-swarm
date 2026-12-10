@@ -14,6 +14,14 @@ For autonomous execution after approval, use `delegate_mission` with the mission
 
 The chat makes the orchestration decisions through MCP. TaskGraph runs the child roles in independent sessions on its configured model routes. For an explicitly unattended mission, `plan_mission` delegates planning and subsequent dispatches to the runner.
 
+## Wake Mission Control on a worker question
+
+In a cloud Work chat, subscribe to the plugin event `worker.question` for each chat-led mission ID. Subscribe before dispatch. One Mission Control subscription owns each mission. Keep the private MCP service running and rescan its tools and events after updating it. The subscribed chat provides and verifies its own HTTPS callback. This connection needs no scheduled chat check.
+
+For each event, read the current mission and its conversation. If the worker is still awaiting that question, reply with `send_mission_message`, using the event's `reply_request_id` for `request_id` and `message_id` for `reply_to`. Reuse that request ID on redelivery. Updates and replies without a request for an answer are journaled silently. A webhook receipt confirms delivery. The linked orchestrator reply confirms the conversation continued.
+
+The worker's committed journal entry drives delivery. The service watches the mission database, restores outstanding questions on startup, and retries transient callback failures with the original event ID. Delivery attempts are recorded in the mission journal. Subscription keys stay in the private plugin registry. [OpenAI MCP Events](https://developers.openai.com/plugins/build/mcp-events)
+
 ## Configure the runner
 
 Install Node.js 24+, Git, Bubblewrap, system Chromium, and this checkout's dependencies with `npm ci`. Run `npm link` in the checkout to make `taskgraph-mcp` available to local plugin clients. The runner applies the same project manifests and sandbox as the CLI.

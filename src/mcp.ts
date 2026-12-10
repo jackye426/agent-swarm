@@ -5,6 +5,7 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
+import type { ServerCapabilities } from "@modelcontextprotocol/sdk/types.js";
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
 import { z } from "zod";
 import { PluginRunner } from "./plugin-runner.ts";
@@ -39,6 +40,10 @@ export function missionServer(runner: PluginRunner) {
     idempotentHint: true,
     openWorldHint: true,
   };
+  // The current SDK predates MCP Events but preserves additional capabilities on the wire.
+  const eventCapabilities: ServerCapabilities & {events: Record<string, never>} = {events:{}};
+  server.server.registerCapabilities(eventCapabilities);
+  server.server.fallbackRequestHandler = request => runner.questions.handle(request.method, request.params);
   const read = {
     readOnlyHint: true,
     destructiveHint: false,

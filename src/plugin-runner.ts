@@ -26,6 +26,7 @@ import { activeWorker, missionMessages, openQuestions, postMessage, type Message
 import { registerMission } from "./registry.ts";
 import { missionReview } from "./review.ts";
 import { Store } from "./store.ts";
+import { QuestionEvents } from "./question-events.ts";
 import type {
   DispatchRole,
   Mission,
@@ -127,6 +128,7 @@ export class PluginRunner {
   state: string;
   index: DatabaseSync;
   catalog: ProjectCatalog;
+  questions: QuestionEvents;
   constructor(configPath: string) {
     const base = dirname(resolve(configPath));
     this.config = configSchema.parse(
@@ -158,6 +160,7 @@ export class PluginRunner {
       this.state,
       this.index,
     );
+    this.questions = new QuestionEvents(this.index, id => this.open(id));
   }
   open(id: string) {
     const row = this.index
@@ -170,6 +173,7 @@ export class PluginRunner {
     throw new Error("Mission directory identity changed");
   }
   recover() {
+    this.questions.recover();
     for (const row of this.index
       .prepare("SELECT mission FROM requests")
       .all()) {
@@ -478,6 +482,7 @@ export class PluginRunner {
     }
   }
   close() {
+    this.questions.close();
     this.index.close();
   }
 }
