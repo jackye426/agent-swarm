@@ -22,6 +22,7 @@ import {
 } from "./mission.ts";
 import { ensureJob } from "./plugin-job.ts";
 import { enableDelegation } from "./delegation.ts";
+import { activeWorker, missionMessages, openQuestions, postMessage, type MessageBody } from "./mission-messages.ts";
 import { registerMission } from "./registry.ts";
 import { missionReview } from "./review.ts";
 import { Store } from "./store.ts";
@@ -71,6 +72,8 @@ function view(store: Store, assignmentId?: string, paths?: string[]) {
   store.db.exec("BEGIN");
   try {
     const m = store.readState();
+    const messages = m.approved ? missionMessages(store, m.approved) : [];
+    const worker = m.project && m.approved ? activeWorker(store) : undefined;
     const planning = !m.project
       ? {
           brief: m.brief,
@@ -85,6 +88,9 @@ function view(store: Store, assignmentId?: string, paths?: string[]) {
     return {
       mission_id: m.id,
       version: m.version,
+      conversation: { latest: messages.slice(-5), open_questions: openQuestions(messages)
+        .filter(q => q.assignment === null || q.assignment === worker?.id).map(q =>
+        ({ id: q.id, assignment: q.assignment, sender: q.sender, text: q.text })) },
       orchestration: m.client && !("delegation" in m && m.delegation?.revision === m.revision) ? "client" : "runner",
       ...planning,
       project: m.routing?.project ?? m.client?.project,
@@ -369,6 +375,18 @@ export class PluginRunner {
       });
       ensureJob(store);
       return view(store);
+    } finally { store.close(); }
+  }
+  sendMessage(id: string, revision: string, assignment: string | null, request: string, body: MessageBody) {
+    const store = this.open(id);
+    try {
+      return postMessage(store, revision, assignment, "orchestrator", "active-chat", request, body);
+    } finally { store.close(); }
+  }
+  readMessages(id: string, revision: string, after: number) {
+    const store = this.open(id);
+    try {
+      return { messages: missionMessages(store, revision, after, 100) };
     } finally { store.close(); }
   }
   async dispatch(

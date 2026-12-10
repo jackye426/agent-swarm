@@ -9,6 +9,7 @@ import {
 } from "node:fs";
 import { basename, dirname, join, resolve, sep } from "node:path";
 import { Agent } from "./agent.ts";
+import { ConversationPaused } from "./worker-conversation.ts";
 import { z } from "zod";
 import { checkout, git, gitRaw, makeRepo, readText, safePath } from "./git.ts";
 import { IncompleteWork, scrutinize, userTest, workFeature } from "./roles.ts";
@@ -613,6 +614,7 @@ export async function step(
       () => store.event("heartbeat", dispatch),
       15_000,
     ).unref();
+    let suspended = false;
     try {
       // The outcome and removal of its assignment share the same durable checkpoint.
       // A process lost before that checkpoint can recover only this assignment.
@@ -682,6 +684,12 @@ export async function step(
     } catch (e) {
       // Resume from the latest durable checkpoint, including a contract drafted before decomposition.
       const durable = store.read();
+      if (e instanceof ConversationPaused) {
+        suspended = true;
+        durable.paused = true;
+        store.persist(durable, "paused", { assignment: dispatch.id });
+        return durable;
+      }
       delete durable.assignment;
       if (assignment) durable.stage = assignment.role;
       durable.blocked = e instanceof Error ? e.message : String(e);
@@ -694,7 +702,7 @@ export async function step(
       return durable;
     } finally {
       clearInterval(heartbeat);
-      store.event("dispatch_finished", dispatch);
+      store.event(suspended ? "dispatch_interrupted" : "dispatch_finished", dispatch);
     }
   });
 }

@@ -17,6 +17,7 @@ import {
 } from "./client-orchestration.ts";
 import { dispatchRoles, projectSchema } from "./types.ts";
 import { githubRepository, projectName } from "./project-catalog.ts";
+import { messageBody } from "./mission-messages.ts";
 
 function response(data: Record<string, unknown>) {
   return {
@@ -142,6 +143,17 @@ export function missionServer(runner: PluginRunner) {
       response(await runner.approve(mission_id, revision)),
   );
   const approved = { mission_id: id, version, revision };
+  server.registerTool("send_mission_message", {
+    description: "Start a conversation with a worker or reply while it runs. Use assignment_id to address the active worker, or omit it for mission-wide guidance. Set reply_to to the question ID when answering. Reuse request_id on a transport retry.",
+    annotations: write,
+    inputSchema: { mission_id: id, revision, assignment_id: z.uuid().optional(), request_id: z.uuid(), ...messageBody.shape },
+  }, ({ mission_id, revision, assignment_id, request_id, ...body }) =>
+    response(runner.sendMessage(mission_id, revision, assignment_id ?? null, request_id, body)));
+  server.registerTool("read_mission_messages", {
+    description: "Read the timestamped conversation in order. Pass the last seq as after to read the next page.",
+    annotations: read,
+    inputSchema: { mission_id: id, revision, after: z.number().int().nonnegative().default(0) },
+  }, ({ mission_id, revision, after }) => response(runner.readMessages(mission_id, revision, after)));
   server.registerTool(
     "delegate_mission",
     {

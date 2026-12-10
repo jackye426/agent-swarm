@@ -46,6 +46,7 @@ test("OAuth grants and refreshes authorize only plan-backed roles, and a failed 
   let authorization: URL;
   let refreshes = 0,
     failStream = false;
+  let askDuringTurn = false;
   const directScopes =
     "resource.invoke offline_access openid chatgpt.tokens.use.direct";
   t.mock.method(
@@ -114,7 +115,10 @@ test("OAuth grants and refreshes authorize only plan-backed roles, and a failed 
           : {
               type: "response.completed",
               response: {
-                output: [
+                output: askDuringTurn && payload.tools && !payload.input.some((m: {content: string}) => m.content === "The orchestrator answered.") ? [
+                  { type: "function_call", name: "send_mission_message", call_id: "fixture-call",
+                    arguments: JSON.stringify({ text: "Which file?", reply_to: null, request_reply: true }) },
+                ] : [
                   {
                     type: "message",
                     content: [{ type: "output_text", text: '{"ok":true}' }],
@@ -208,12 +212,24 @@ test("OAuth grants and refreshes authorize only plan-backed roles, and a failed 
       await new Agent(store, m, role, "Role assignment").ask("Report", schema),
       { ok: true },
     );
+  askDuringTurn = true;
+  const worker = new Agent(store, m, "worker", "Role assignment");
+  let sent = false;
+  worker.channel = {
+    sync: async () => sent ? "The orchestrator answered." : undefined,
+    observe: async () => {},
+    needsAttention: () => false,
+    finish: () => true,
+    send(body) { assert.equal(body.text, "Which file?"); sent = true; },
+  };
+  assert.deepEqual(await worker.ask("Report", schema), { ok: true });
+  assert.ok(sent);
   failStream = true;
   await assert.rejects(
     new Agent(store, m, "worker", "Role assignment").ask("Report", schema),
     /subscription_sharing_usage_limit_exceeded/,
   );
-  assert.deepEqual(calls, ["plan", "plan", "plan", "reviewer", "plan"]);
+  assert.deepEqual(calls, ["plan", "plan", "plan", "reviewer", "plan", "plan", "plan"]);
   assert.doesNotMatch(
     JSON.stringify(store.events()),
     /fixture-review-key|fixture-refresh|Bearer renewed/,
@@ -285,10 +301,12 @@ test("authenticated HTTP advertises only registered project tools and rejects un
     "list_projects",
     "open_mission",
     "plan_mission",
+    "read_mission_messages",
     "register_project",
     "resume_mission",
     "review_mission",
     "scope_mission",
+    "send_mission_message",
     "submit_correction",
     "submit_plan",
   ]);

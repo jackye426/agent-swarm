@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
-import { spawnSync } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { EventEmitter, once } from "node:events";
 import {
   cpSync,
@@ -20,7 +20,8 @@ import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/
 import { assignAgent, clientView } from "../src/client-orchestration.ts";
 import { git } from "../src/git.ts";
 import { missionHttp } from "../src/mcp.ts";
-import { step } from "../src/mission.ts";
+import { initialize, proposalDigest, step } from "../src/mission.ts";
+import { missionMessages, openQuestions } from "../src/mission-messages.ts";
 import { PluginRunner } from "../src/plugin-runner.ts";
 import type { DispatchRole } from "../src/types.ts";
 
@@ -72,6 +73,287 @@ async function listen(t: TestContext, server: Server) {
   assert.ok(address && typeof address !== "string");
   return "http://127.0.0.1:" + address.port;
 }
+
+test(
+  "a delegated worker and orchestrator initiate independently and finish their exchange across a killed worker process",
+  { timeout: 60_000 },
+  async (t) => {
+    if (
+      spawnSync("bwrap", [
+        "--unshare-user",
+        "--ro-bind",
+        "/",
+        "/",
+        "--",
+        "/bin/true",
+      ]).status !== 0
+    )
+      return t.skip("requires a working Bubblewrap sandbox");
+    const dir = mkdtempSync(join(tmpdir(), "taskgraph-conversation-"));
+    const repo = join(dir, "repo");
+    cpSync(join(example, "app"), repo, { recursive: true });
+    git(repo, "init", "-qb", "main");
+    git(repo, "add", ".");
+    git(repo, "commit", "-qm", "Conversation fixture");
+    let release!: () => void;
+    const untilRestart = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    let restarted = false;
+    const url = await listen(
+      t,
+      createServer(async (req, res) => {
+        const chunks = [];
+        for await (const chunk of req) chunks.push(chunk);
+        const { messages, tools } = JSON.parse(
+          Buffer.concat(chunks).toString(),
+        );
+        const prompts: string[] = messages
+          .filter((m: { role: string }) => m.role === "user")
+          .map((m: { content: string }) => m.content);
+        type Item = {
+          id: string;
+          text: string;
+          sender: string;
+          reply_to: string | null;
+        };
+        let content, tool;
+        if (!tools) {
+          const info = JSON.parse(
+            prompts
+              .findLast((p) => p.includes('"replyRequired"'))!
+              .split("\nResponse schema:")[0],
+          );
+          const history: Item[] = info.conversation;
+          const question = history.find((m) =>
+            info.replyRequired.includes(m.id),
+          );
+          if (history.length && !restarted) await untilRestart;
+          const latest = JSON.parse(
+            prompts.at(-1)!.split("\nResponse schema:")[0],
+          );
+          const next =
+            question && !latest.excerpt
+              ? {
+                  action: "inspect",
+                  path: "record.mjs",
+                  needle: "function toRecord",
+                }
+              : question
+                ? {
+                    action: "send",
+                    text: "Keep the supplied ID including its prefix.",
+                    reply_to: question.id,
+                    request_reply: false,
+                  }
+                : info.feature && !history.length
+                  ? {
+                      action: "send",
+                      text: "Which behavior are you testing?",
+                      reply_to: null,
+                      request_reply: true,
+                    }
+                  : { action: "continue" };
+          content = { next };
+        } else {
+          const history: Item[] = prompts
+            .filter((p) => p.startsWith("Shared mission conversation."))
+            .flatMap((p) => JSON.parse(p.slice(p.indexOf("\n") + 1)));
+          const proactive = history.find(
+            (m) => m.text === "Which behavior are you testing?",
+          );
+          if (history.length && !restarted) await untilRestart;
+          if (!history.some((m) => m.text === "How should I store the ID?")) {
+            tool = {
+              text: "How should I store the ID?",
+              reply_to: null,
+              request_reply: true,
+            };
+          } else if (
+            proactive &&
+            !history.some((m) => m.reply_to === proactive.id)
+          ) {
+            tool = {
+              text: "I will test the persisted ID.",
+              reply_to: proactive.id,
+              request_reply: false,
+            };
+          } else {
+            assert.ok(
+              history.some(
+                (m) => m.text === "Keep the supplied ID including its prefix.",
+              ),
+            );
+            const task = prompts.findLast((p) =>
+              p.includes("\nResponse schema:"),
+            )!;
+            const item = agents.single;
+            if (task.includes("Design ONE"))
+              content = {
+                path: item.test,
+                title: "Keep supplied ID",
+                expected: item.expected,
+              };
+            else if (task.includes("Implement the smallest"))
+              content = {
+                files: [{ path: item.path, content: item.code }],
+                expectedBehavior: "Retain supplied ID",
+              };
+            else
+              content = {
+                outcome: "success",
+                completed: "Checked stored record.",
+                remaining: [],
+                issues: [],
+                skillFeedback: {
+                  followed: true,
+                  deviations: [],
+                  suggestions: [],
+                },
+              };
+          }
+        }
+        const message = tool
+          ? {
+              tool_calls: [
+                {
+                  function: {
+                    name: "send_mission_message",
+                    arguments: JSON.stringify(tool),
+                  },
+                },
+              ],
+            }
+          : { content: JSON.stringify(content) };
+        res.setHeader("content-type", "application/json");
+        res.end(
+          JSON.stringify({
+            choices: [{ message }],
+            usage: { total_tokens: 3 },
+          }),
+        );
+      }),
+    );
+    const store = initialize(
+      join(dir, "mission"),
+      repo,
+      { text: "Persist the supplied fields" },
+      join(example, "project.json"),
+      {
+        project: "importer",
+        primary: { provider: "local", model: "fixture", url },
+        reviewer: {
+          profile: "independent",
+          model: "fixture",
+          url,
+          keyEnv: "UNUSED",
+        },
+      },
+      { project: "importer", reviewerProfile: "independent" },
+    );
+    const m = store.read();
+    m.contract = {
+      assertions: [
+        { id: "SINGLE", outcome: "Persist ID", evidenceCase: "SINGLE" },
+      ],
+    };
+    m.milestones = [
+      {
+        id: "import",
+        title: "Persist",
+        features: [{ ...feature("single"), fulfills: ["SINGLE"] }],
+      },
+    ];
+    m.approved = m.revision = proposalDigest(m);
+    m.delegation = { revision: m.revision };
+    m.stage = "worker";
+    store.persist(m, "test_approved");
+    const assigned = await assignAgent(
+      store,
+      m.version,
+      m.revision,
+      "worker",
+      "single",
+      "runner",
+    );
+    const program =
+      "import {Store} from './src/store.ts'; import {step} from './src/mission.ts'; const s=new Store(process.argv[1]);try{await step(s,s.read().version,process.argv[2])}finally{s.close()}";
+    const launch = () =>
+      spawn(
+        process.execPath,
+        ["--input-type=module", "-e", program, store.dir, assigned.id],
+        { cwd: join(import.meta.dirname, ".."), stdio: "inherit" },
+      );
+    let child = launch();
+    try {
+      for (
+        let i = 0;
+        i < 300 && missionMessages(store, m.revision).length < 2;
+        i++
+      )
+        await delay(35);
+      const before = missionMessages(store, m.revision);
+      assert.equal(
+        before.length,
+        2,
+        JSON.stringify({
+          blocked: store.read().blocked,
+          recent: store
+            .events()
+            .slice(-8)
+            .map((e) => ({
+              kind: e.kind,
+              role: e.data.role,
+              reason: e.data.reason,
+            })),
+        }),
+      );
+      assert.ok(before.every((msg) => !msg.reply_to && msg.request_reply));
+      assert.deepEqual(
+        new Set(before.map((msg) => msg.sender)),
+        new Set(["worker", "orchestrator"]),
+      );
+      const stopped = once(child, "exit");
+      child.kill("SIGKILL");
+      assert.equal((await stopped)[1], "SIGKILL");
+      assert.equal(store.read().assignment?.id, assigned.id);
+      restarted = true;
+      release();
+      child = launch();
+      assert.equal((await once(child, "exit"))[0], 0);
+      const transcript = missionMessages(store, m.revision);
+      assert.equal(transcript.length, 4);
+      assert.ok(transcript.every((msg) => msg.assignment === assigned.id));
+      assert.deepEqual(openQuestions(transcript), []);
+      assert.ok(
+        store
+          .events()
+          .some(
+            (e) =>
+              e.kind === "conversation_inspection" &&
+              e.data.path === "record.mjs",
+          ),
+      );
+      const workers = transcript.filter((msg) => msg.sender === "worker");
+      assert.notEqual(workers[0].session, workers[1].session);
+      assert.equal(
+        store.read().handoffs.at(-1)?.attempt,
+        assigned.id,
+        store.read().blocked ?? "",
+      );
+      assert.notEqual(store.read().head, m.head);
+    } finally {
+      release();
+      if (child.exitCode === null && child.signalCode === null) {
+        const exited = once(child, "exit");
+        child.kill("SIGKILL");
+        await exited;
+      }
+      store.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  },
+);
 
 test("a chat can inspect a fresh mission before any model route or credential is configured", async (t) => {
   const dir = mkdtempSync(join(tmpdir(), "taskgraph-chat-draft-"));
@@ -208,6 +490,8 @@ test(
     });
     let partial = true,
       retryVerifier = true;
+    const questionId = randomUUID();
+    let workerAsked = false;
     const modelUrl = await listen(
       t,
       createServer(async (req, res) => {
@@ -216,7 +500,7 @@ test(
         const { messages, model } = JSON.parse(
           Buffer.concat(chunks).toString(),
         );
-        const prompt: string = messages.at(-1).content;
+        const prompt: string = messages.findLast((m: { content: string }) => m.content.includes("\nResponse schema:")).content;
         calls.push({
           model,
           keyed: req.headers.authorization === "Bearer test-reviewer",
@@ -238,6 +522,15 @@ test(
             coverageNotes: [],
           };
         } else {
+          if (!workerAsked && JSON.stringify(messages).includes(questionId)) {
+            workerAsked = true;
+            res.setHeader("content-type", "application/json");
+            res.end(JSON.stringify({ choices: [{ message: { tool_calls: [{ function: {
+              name: "send_mission_message", arguments: JSON.stringify({ text: "Yes. Should IDs keep their prefix?",
+                reply_to: questionId, request_reply: true }),
+            } }] } }] }));
+            return;
+          }
           const data = JSON.parse(
             messages[1].content
               .split("\nResponse schema:")[0]
@@ -448,7 +741,23 @@ test(
     const inFlight = await call("dispatch_agent", first);
     assert.equal(inFlight.active_assignment, receipt.assignment!.id);
     assert.equal(inFlight.result, null);
+    const contact = { ...fixed, assignment_id: receipt.assignment!.id, request_id: questionId,
+      text: "Are you testing the persisted records?", reply_to: null, request_reply: true };
+    await call("send_mission_message", contact);
+    await call("send_mission_message", contact);
+    await assert.rejects(call("send_mission_message", { ...contact, text: "A conflicting resend." }), /different message/);
+    await assert.rejects(call("send_mission_message", { ...contact, request_id: randomUUID(), assignment_id: randomUUID() }), /no longer active/);
     worker.emit("finish");
+    for (let i = 0; i < 200 && runner.readMessages(mission_id, revision, 0).messages.length < 2; i++) await delay(25);
+    const exchange = runner.readMessages(mission_id, revision, 0).messages;
+    assert.equal(exchange.length, 2);
+    assert.equal(exchange[1].reply_to, questionId);
+    assert.equal(exchange[1].assignment, receipt.assignment!.id);
+    const page = await client.callTool({name:"read_mission_messages", arguments:{...fixed, after:exchange[0].seq}});
+    assert.deepEqual(page.structuredContent, { messages: [exchange[1]] });
+    assert.equal((await call("get_mission", { mission_id })).conversation.open_questions[0].id, exchange[1].id);
+    await call("send_mission_message", { ...contact, assignment_id: undefined, request_id: randomUUID(), text: "Keep the prefix.",
+      reply_to: exchange[1].id, request_reply: false });
     state = await waitFor(receipt.assignment!.id);
     assert.equal(state.result.outcome, "partial");
     assert.equal(state.stage, "triage");

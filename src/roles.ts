@@ -3,6 +3,8 @@ import { randomUUID } from "node:crypto";
 import { existsSync, mkdirSync, unlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { Agent } from "./agent.ts";
+import { activeWorker } from "./mission-messages.ts";
+import { WorkerConversation } from "./worker-conversation.ts";
 import { git, readText, safePath, writeText } from "./git.ts";
 import { checkRetryBase, reproducedRegression, restoreRegression, restoreRetry } from "./retry.ts";
 import {
@@ -133,6 +135,10 @@ export async function workFeature(
     "worker",
     "Implement only your assigned feature using the provided file and check tools. Write tests first. Treat previously passing behaviors as obligations.",
   );
+  if (m.approved && activeWorker(store)?.id === attempt) {
+    agent.channel = new WorkerConversation(store, m, feature, attempt, agent.id);
+    agent.messages[0].content += " You can contact the orchestrator at any step using send_mission_message. Ask for context or direction when needed, report observations or reply to messages. Use request_reply when you need an answer to continue.";
+  }
   const readableModules = [
     ...new Set([
       ...feature.files,
@@ -462,6 +468,7 @@ export async function workFeature(
     "All runner tests pass. Hand back your actual completed work, unfinished work, discovered issues and skill adherence. Empty arrays/string are appropriate for no issues or remaining work. Report only this assigned feature. Verification via recorded adapters is sufficient wherever the contract calls for offline checks. Final check output: " +
       commands.at(-1)!.output.slice(-3200),
     handoffSchema,
+    true,
   );
   if (
     summary.outcome !== "success" ||

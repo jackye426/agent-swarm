@@ -12,6 +12,12 @@ export async function askPlan(
   model: string,
   messages: RoleMessage[],
   schema: ZodType,
+  tool?: {
+    name: string;
+    description: string;
+    strict: boolean;
+    parameters: Record<string, unknown>;
+  },
 ) {
   const token = await planAccessToken();
   const client = new OpenAI({
@@ -34,6 +40,12 @@ export async function askPlan(
           content: m.content,
         })),
         text: { format: zodTextFormat(schema, "mission_response") },
+        ...(tool
+          ? {
+              tools: [{ type: "function" as const, ...tool }],
+              parallel_tool_calls: false,
+            }
+          : {}),
       },
       { signal: AbortSignal.timeout(240_000) },
     );
@@ -50,9 +62,15 @@ export async function askPlan(
           .flatMap((item) => (item.type === "message" ? item.content : []))
           .flatMap((part) => (part.type === "output_text" ? [part.text] : []))
           .join("") || streamed;
-      if (!reply) throw failure("empty_output");
+      const calls = event.response.output.flatMap((item) =>
+        item.type === "function_call"
+          ? [{ name: item.name, arguments: item.arguments }]
+          : [],
+      );
+      if (!reply && !calls.length) throw failure("empty_output");
       return {
         content: reply,
+        calls,
         usage: event.response.usage ?? null,
         finish: "completed",
       };
