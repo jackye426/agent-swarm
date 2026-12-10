@@ -12,8 +12,8 @@ import {
 import { join, resolve } from "node:path";
 import { tmpdir } from "node:os";
 import { Agent } from "../src/agent.ts";
-import { restoreRetry } from "../src/retry.ts";
-import { reviewSections } from "../src/roles.ts";
+import { restoreRegression, restoreRetry } from "../src/retry.ts";
+import { reviewSections, workFeature } from "../src/roles.ts";
 
 test("review sections preserve every file, hunk and oversized line", () => {
   const one = "diff --git a/a b/a\n+alpha\n";
@@ -905,6 +905,59 @@ async function exerciseWorkerRetry(t: TestContext, fullTestFile: boolean) {
   );
   assert.equal(item.findings[1].decisions.length, 1);
 }
+
+test("a fresh worker replays the saved assertion before its first model request", async (t) => {
+  if (spawnSync("bwrap", ["--unshare-user", "--ro-bind", "/", "/", "--", "/bin/true"]).status !== 0)
+    return t.skip("requires a working Bubblewrap sandbox");
+  const { store, home, m } = setup(t);
+  const path = "test/saved.test.mjs";
+  m.project.testFiles = [path];
+  const attempt = "interrupted-booking";
+  let replay = false;
+  let designs = 0;
+  t.mock.method(Agent.prototype, "ask", async (prompt: string) => {
+    if (prompt.includes("Design ONE")) {
+      assert.equal(replay, false);
+      designs++;
+      return {
+        path, title: "a booking displays confirmation",
+        imports: [{ module: "booking.mjs", names: ["book"] }], setup: [],
+        assertions: [{ actualExpression: "book([], 'Sam')", expectedExpression: "'Booking confirmed'" }],
+      };
+    }
+    assert.ok(replay);
+    if (prompt.includes("Implement the smallest")) {
+      assert.match(prompt, /Show confirmation/);
+      return {
+        expectedBehavior: "Confirm the booking",
+        files: [{ path: "booking.mjs", content: "export function book() { return 'Booking confirmed'; }" }],
+      };
+    }
+    assert.match(prompt, /Hand back/);
+    return { outcome: "success", completed: "Confirmed booking", remaining: [], issues: [],
+      skillFeedback: { followed: true, deviations: [], suggestions: [] } };
+  });
+  const event = store.event.bind(store);
+  t.mock.method(store, "event", (kind: string, data: Record<string, unknown>) => {
+    event(kind, data);
+    if (kind === "worker_check" && data.regression) throw new Error("deliberate disconnect");
+  });
+  await assert.rejects(workFeature(store, m, checkout(home, m.head), feature, attempt), /deliberate disconnect/);
+  const original = readFileSync(join(home, "work", path));
+  const fresh = new Store(home);
+  t.after(() => fresh.close());
+  const work = checkout(home, m.head);
+  assert.equal(restoreRegression(fresh, m, work, feature, "another-assignment"), undefined);
+  assert.equal(restoreRegression(fresh, { ...m, head: "different" }, work, feature, attempt), undefined);
+  assert.equal(restoreRegression(fresh, { ...m, revision: "different" }, work, feature, attempt), undefined);
+  assert.equal(restoreRegression(fresh, m, work, { ...feature, id: "other" }, attempt), undefined);
+  replay = true;
+  const handoff = await workFeature(fresh, m, work, feature, attempt);
+  assert.equal(designs, 1);
+  assert.deepEqual(handoff.commands.map(c => c.exitCode), [0, 1, 0]);
+  assert.deepEqual(readFileSync(join(work, path)), original);
+  assert.deepEqual(handoff.tests, [path]);
+});
 
 test("an incomplete worker and coverage suggestion survive reopening and dispatch redelivery",
   t => exerciseWorkerRetry(t, false));

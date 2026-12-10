@@ -4,7 +4,7 @@ import { existsSync, mkdirSync, unlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { Agent } from "./agent.ts";
 import { git, readText, safePath, writeText } from "./git.ts";
-import { checkRetryBase, restoreRetry } from "./retry.ts";
+import { checkRetryBase, reproducedRegression, restoreRegression, restoreRetry } from "./retry.ts";
 import {
   placeNodeTests,
   repairTestSetup,
@@ -141,11 +141,16 @@ export async function workFeature(
         .flatMap((h) => h.feature.files),
     ]),
   ];
-  const check = (dir = work) => {
+  const check = (dir = work, saveRegression = false) => {
     const result = runProjectCheck(dir, p);
+    // The test bytes and their failed command commit in the same SQLite row.
+    const regression = saveRegression && result.exitCode !== 0 && result.output.includes("ERR_ASSERTION")
+      ? { attempt, base: m.head, revision: m.revision, tests: files(dir, [...testPaths]), expected }
+      : undefined;
     store.event("worker_check", {
       session: agent.id,
       feature: feature.id,
+      regression,
       ...result,
     });
     return result;
@@ -158,6 +163,7 @@ export async function workFeature(
   const accepted = files(work, feature.files);
   const acceptedTests = files(work, p.testFiles);
   const retry = restoreRetry(store, m, work, feature);
+  const checkpoint = restoreRegression(store, m, work, feature, attempt);
   const existing = files(work, [
     ...readableModules,
     ...p.testFiles,
@@ -201,7 +207,7 @@ export async function workFeature(
   let red;
   let testPath = "";
   const testPaths = new Set(
-    retry?.tests.filter((path) => p.testFiles.includes(path)),
+    checkpoint ? Object.keys(checkpoint.regression.tests) : retry?.tests.filter((path) => p.testFiles.includes(path)),
   );
   const commands = [baseline];
   function incomplete(reason: string): never {
@@ -223,7 +229,16 @@ export async function workFeature(
       tests: [...testPaths],
     });
   }
-  let expected: Record<string, string | number | boolean> = {};
+  let expected: Record<string, string | number | boolean> = checkpoint?.regression.expected ?? {};
+  const checkRegression = () => retry
+    ? checkRetryBase(work, m.head, [...testPaths], dir => check(dir, !checkpoint))
+    : check(work, !checkpoint);
+  if (checkpoint) {
+    red = checkRegression();
+    commands.push(red);
+    if (!reproducedRegression(checkpoint, red))
+      incomplete("The restored regression did not reproduce its recorded assertion");
+  }
   const unusedTestFiles = p.testFiles.filter((path) => !existing[path]);
   const initialTestFiles = new Set(
     p.testFiles.filter((path) => existsSync(safePath(work, path))),
@@ -262,7 +277,7 @@ export async function workFeature(
       : "") +
     "\n" +
     JSON.stringify(data);
-  for (let i = 0; i < 3; i++) {
+  for (let i = 0; !checkpoint && i < 3; i++) {
     let tests;
     const amended = new Map<string, string>();
     if (fixture) {
@@ -334,7 +349,7 @@ export async function workFeature(
       // A restored test may already reproduce the regression even if no approved
       // file can fit the new case. Verify its original assertions on the base.
       if (e instanceof TestCapacityError && retry && i === 0 && testPaths.size && !amended.size) {
-        red = checkRetryBase(work, m.head, [...testPaths], check);
+        red = checkRegression();
         commands.push(red);
         if (red.exitCode !== 0 && red.output.includes("ERR_ASSERTION")) {
           store.event("retry_tests_reused", {
@@ -364,7 +379,7 @@ export async function workFeature(
       testPaths.add(file);
     }
     testPath = path;
-    red = retry ? checkRetryBase(work, m.head, [...testPaths], check) : check();
+    red = checkRegression();
     commands.push(red);
     if (red.exitCode !== 0 && red.output.includes("ERR_ASSERTION")) break;
     testPrompt =
@@ -397,6 +412,10 @@ export async function workFeature(
       ? "Use executedExamples as the source of truth for each call's arguments and expected result. Trace those exact values through your proposed code. "
       : "") +
     JSON.stringify({
+      resumedAssignment: checkpoint ? { ...data, files: files(work, [
+        ...readableModules.filter(path => !feature.files.includes(path)),
+        ...p.contextFiles, p.skills[feature.skill],
+      ]) } : undefined,
       executedExamples: examples,
       acceptedSource: accepted,
       current: retry ? files(work, feature.files) : undefined,

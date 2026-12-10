@@ -582,8 +582,10 @@ export async function step(
         "SELECT kind,data FROM events WHERE kind IN ('dispatch_started','dispatch_finished','dispatch_interrupted') ORDER BY seq DESC LIMIT 1",
       )
       .get();
+    const interrupted = previous && previous.kind !== "dispatch_finished"
+      ? JSON.parse(String(previous.data)) : undefined;
     if (previous?.kind === "dispatch_started")
-      store.event("dispatch_interrupted", JSON.parse(String(previous.data)));
+      store.event("dispatch_interrupted", interrupted);
     const dispatch = {
       id: assignment?.id ?? randomUUID(),
       stage: assignment?.role ?? m.stage,
@@ -593,6 +595,11 @@ export async function step(
         assignment?.feature ??
         (m.stage === "worker" ? eligibleFeatures(m)[0]?.id : undefined),
     };
+    if (!assignment && dispatch.stage === "worker" &&
+      interrupted?.stage === dispatch.stage && interrupted.candidate === dispatch.candidate &&
+      interrupted.revision === dispatch.revision && interrupted.feature === dispatch.feature) {
+      dispatch.id = interrupted.id;
+    }
     store.event("dispatch_started", dispatch);
     const heartbeat = setInterval(
       () => store.event("heartbeat", dispatch),

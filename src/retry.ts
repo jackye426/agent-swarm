@@ -2,7 +2,49 @@ import { mkdtempSync, readFileSync, rmdirSync } from "node:fs";
 import { join } from "node:path";
 import { git, gitRaw, readText, safePath, writeText } from "./git.ts";
 import type { Store } from "./store.ts";
-import type { Feature, Handoff, Mission } from "./types.ts";
+import type { CommandResult, Feature, Handoff, Mission } from "./types.ts";
+
+type RegressionCheckpoint = {
+  tests: Record<string, string>;
+  expected: Record<string, string | number | boolean>;
+};
+
+export function restoreRegression(
+  store: Store,
+  m: Mission,
+  work: string,
+  feature: Feature,
+  attempt: string,
+) {
+  const row = store.db.prepare(`
+    SELECT data FROM events WHERE kind='worker_check'
+    AND json_extract(data,'$.regression.attempt')=?
+    AND json_extract(data,'$.regression.base')=?
+    AND json_extract(data,'$.regression.revision')=?
+    AND json_extract(data,'$.feature')=? ORDER BY seq DESC LIMIT 1
+  `).get(attempt, m.head, m.revision, feature.id);
+  if (!row) return;
+  const saved = JSON.parse(String(row.data)) as CommandResult & {
+    regression: RegressionCheckpoint;
+  };
+  const paths = Object.keys(saved.regression.tests);
+  if (!paths.length || paths.some((path) => !m.project.testFiles.includes(path)))
+    throw new Error("Regression checkpoint exceeds approved test files");
+  for (const path of paths) writeText(work, path, saved.regression.tests[path]);
+  return saved;
+}
+
+export function reproducedRegression(saved: CommandResult, replay: CommandResult) {
+  // Node includes execution times and temporary checkout paths in the report.
+  const details = (output: string) => output.split("\n").filter((line) =>
+    /^\s*(?:actual:|expected:|operator:|code: 'ERR_ASSERTION'|AssertionError|[+\-] )/.test(line),
+  ).join("\n") || output;
+  return (
+    saved.exitCode !== 0 && replay.exitCode === saved.exitCode &&
+    JSON.stringify(replay.command) === JSON.stringify(saved.command) &&
+    replay.output.includes("ERR_ASSERTION") && details(saved.output) === details(replay.output)
+  );
+}
 
 export function restoreRetry(
   store: Store,
