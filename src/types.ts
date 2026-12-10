@@ -126,6 +126,19 @@ export type Assignment = {
   candidate: string;
   role: DispatchRole;
   feature?: string;
+  decisionId?: string;
+};
+export type HandoffDecision = {
+  id: string;
+  attempt: string;
+  sourceEvent: number;
+  session: string;
+  feature: string;
+  candidate: string;
+  instruction: string;
+  verification: string;
+  findings: string[];
+  assignmentId?: string;
 };
 export type CommandResult = {
   command: string[];
@@ -254,6 +267,7 @@ export interface Mission {
     perMissionScope?: boolean;
   };
   assignment?: Assignment;
+  delegation?: { revision: string; decision?: HandoffDecision };
   firstValidator?: Report["role"];
 }
 export type MissionState =

@@ -279,6 +279,7 @@ test("authenticated HTTP advertises only registered project tools and rejects un
   assert.deepEqual((await client.listTools()).tools.map((x) => x.name).sort(), [
     "approve_and_start",
     "decide_finding",
+    "delegate_mission",
     "dispatch_agent",
     "get_mission",
     "list_projects",

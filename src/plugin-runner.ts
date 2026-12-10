@@ -21,6 +21,7 @@ import {
   validateProjectCheckout,
 } from "./mission.ts";
 import { ensureJob } from "./plugin-job.ts";
+import { enableDelegation } from "./delegation.ts";
 import { registerMission } from "./registry.ts";
 import { missionReview } from "./review.ts";
 import { Store } from "./store.ts";
@@ -84,7 +85,7 @@ function view(store: Store, assignmentId?: string, paths?: string[]) {
     return {
       mission_id: m.id,
       version: m.version,
-      orchestration: m.client ? "client" : "runner",
+      orchestration: m.client && !("delegation" in m && m.delegation?.revision === m.revision) ? "client" : "runner",
       ...planning,
       project: m.routing?.project ?? m.client?.project,
       stage: m.stage,
@@ -355,6 +356,21 @@ export class PluginRunner {
       store.close();
     }
   }
+  async delegate(id: string, version: number, revision: string) {
+    const store = this.open(id);
+    try {
+      await store.exclusive(async () => {
+        const m = store.read();
+        if (m.revision !== revision || !m.approved || m.approved !== revision)
+          throw new Error("The requested delegation revision is stale");
+        if (m.delegation?.revision === revision) return;
+        checkClientVersion(m, version);
+        enableDelegation(store, m);
+      });
+      ensureJob(store);
+      return view(store);
+    } finally { store.close(); }
+  }
   async dispatch(
     id: string,
     version: number,
@@ -432,6 +448,9 @@ export class PluginRunner {
           approved: report.approved,
           through_event: report.throughEvent,
           model_calls: usage,
+          handoff_decisions: store.db.prepare(
+            "SELECT seq,at,data FROM events WHERE kind='orchestrator_decision' ORDER BY seq",
+          ).all().map(row => ({ seq: row.seq, at: row.at, ...JSON.parse(String(row.data)) })),
           traces,
         },
         images,

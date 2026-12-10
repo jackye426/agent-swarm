@@ -143,6 +143,15 @@ export function missionServer(runner: PluginRunner) {
   );
   const approved = { mission_id: id, version, revision };
   server.registerTool(
+    "delegate_mission",
+    {
+      description: "Delegate remaining execution of the approved revision to the runner. Its orchestrator reads partial handoffs, records decisions and dispatches workers and independent validators. Read progress in get_mission.",
+      annotations: write,
+      inputSchema: approved,
+    },
+    async ({ mission_id, version, revision }) => response(await runner.delegate(mission_id, version, revision)),
+  );
+  server.registerTool(
     "dispatch_agent",
     {
       description:

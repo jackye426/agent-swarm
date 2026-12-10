@@ -87,6 +87,7 @@ export async function assignAgent(
   revision: string,
   role: DispatchRole,
   feature?: string,
+  owner: "client" | "runner" = "client",
 ) {
   function previous() {
     const row = store.db
@@ -112,6 +113,8 @@ export async function assignAgent(
       if (known) return known;
       const m = store.read();
       checkClientVersion(m, version);
+      if (m.delegation?.revision === revision && owner !== "runner")
+        throw new Error("The runner owns dispatch for this delegated revision");
       if (
         !m.approved ||
         revision !== m.approved ||
@@ -137,6 +140,12 @@ export async function assignAgent(
         role,
         feature,
       };
+      const reply = m.delegation?.decision;
+      if (reply && m.delegation?.revision === revision && !reply.assignmentId &&
+        role === "worker" && reply.feature === feature && reply.candidate === m.head) {
+        m.assignment.decisionId = reply.id;
+        reply.assignmentId = m.assignment.id;
+      }
       store.persist(m, "agent_assigned", m.assignment);
       return m.assignment;
     }))
@@ -211,6 +220,10 @@ export function clientView(
     available_roles: roles,
     eligible_features: roles.includes("worker") ? eligibleFeatures(m) : [],
     active_assignment: m.assignment?.id ?? null,
+    next_owner: m.paused || m.blocked || m.stage === "approval" ? "operator"
+      : m.stage === "complete" ? null : m.assignment?.role ??
+        (m.delegation?.revision === m.revision ? "orchestrator" : "client"),
+    delegation: m.delegation?.revision === m.revision ? m.delegation : undefined,
     assignment,
     result,
     findings: (m.findings ?? []).filter(

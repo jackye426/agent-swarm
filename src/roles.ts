@@ -172,6 +172,8 @@ export async function workFeature(
     ...(fixture ? [fixture.module] : []),
   ]);
   const data = {
+    orchestratorReply: m.delegation?.revision === m.revision && m.delegation.decision?.assignmentId === attempt
+      ? m.delegation.decision : undefined,
     savedAttempt: retry && {
       completed: retry.completed,
       remaining: retry.remaining,
@@ -412,6 +414,7 @@ export async function workFeature(
       ? "Use executedExamples as the source of truth for each call's arguments and expected result. Trace those exact values through your proposed code. "
       : "") +
     JSON.stringify({
+      orchestratorReply: data.orchestratorReply,
       resumedAssignment: checkpoint ? { ...data, files: files(work, [
         ...readableModules.filter(path => !feature.files.includes(path)),
         ...p.contextFiles, p.skills[feature.skill],

@@ -30,7 +30,8 @@ export class Agent {
   model: string;
   effort?: string;
   constructor(store: Store, m: Mission, role: Role, instructions: string) {
-    if (role === "orchestrator" && m.client)
+    if (role === "orchestrator" && m.client &&
+      !(m.approved && m.approved === m.revision && m.delegation?.revision === m.revision))
       throw new Error(
         "Planning and orchestration for this mission belong to the active chat",
       );

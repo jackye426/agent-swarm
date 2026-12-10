@@ -13,6 +13,7 @@ import { join, resolve } from "node:path";
 import { tmpdir } from "node:os";
 import { Agent } from "../src/agent.ts";
 import { restoreRegression, restoreRetry } from "../src/retry.ts";
+import { advanceDelegatedMission, enableDelegation } from "../src/delegation.ts";
 import { reviewSections, workFeature } from "../src/roles.ts";
 
 test("review sections preserve every file, hunk and oversized line", () => {
@@ -120,7 +121,6 @@ function setup(t: TestContext, testFiles?: string[]) {
   const dir = mkdtempSync(join(tmpdir(), "missions-test-")),
     source = join(dir, "source"),
     home = join(dir, "mission");
-  t.after(() => rmSync(dir, { recursive: true, force: true }));
   cpSync(join(example, "app"), source, { recursive: true });
   git(source, "init", "-qb", "main");
   git(source, "add", ".");
@@ -131,7 +131,10 @@ function setup(t: TestContext, testFiles?: string[]) {
     join(example, "brief.md"),
     join(example, "project.json"),
   );
-  t.after(() => store.close());
+  t.after(() => {
+    store.close();
+    rmSync(dir, { recursive: true, force: true });
+  });
   const m = store.read();
   if (testFiles) m.project.testFiles = testFiles;
   m.contract = { assertions: [assertion] };
@@ -905,6 +908,54 @@ async function exerciseWorkerRetry(t: TestContext, fullTestFile: boolean) {
   );
   assert.equal(item.findings[1].decisions.length, 1);
 }
+
+test("delegated handoff decisions survive reopening and link exactly one follow-up assignment", async (t) => {
+  const { store, home, m } = setup(t);
+  m.client = { project: "booking", reviewerProfile: "independent" };
+  m.routing = { project: "booking", primary: { provider: "chatgpt-plan", model: "fixture" },
+    reviewer: { profile: "independent", model: "fixture", url: "http://localhost", keyEnv: "UNUSED" } };
+  m.revision = proposalDigest(m);
+  m.approved = m.revision;
+  m.stage = "triage";
+  m.triageReturn = "worker";
+  const h: Handoff = { mission: m.id, feature, base: m.head, candidate: m.head, session: "previous-worker",
+    attempt: "original-assignment", revision: m.revision, milestone: m.milestone,
+    outcome: "partial", completed: "Input displayed", remaining: ["Implement submission", "Verify persistence"],
+    issues: [{ severity: "suggestion", description: "Exercise reload" }],
+    tests: [], commands: [], skillFeedback: { followed: true, deviations: [], suggestions: [] } };
+  handoffFindings(m, h, false);
+  store.persist(m, "incomplete_handoff", h);
+  await assert.rejects(advanceDelegatedMission(store), /No delegation/);
+  enableDelegation(store, m);
+  const decisions = Object.fromEntries(m.findings!.map(f => [
+    f.id, { action: f.kind === "advisory" ? "follow_up" : "retry", reason: "Finish the booking flow" },
+  ]));
+  const model = t.mock.method(Agent.prototype, "ask", async (prompt: string) => {
+    if (prompt.startsWith("Select relevant")) return { reads: [{ path: "booking.mjs", needle: "book" }] };
+    assert.match(prompt, /booking\.mjs/);
+    return { instruction: "Implement the booking action", verification: "Check submission and reload",
+      dispositions: decisions };
+  });
+  const decided = await advanceDelegatedMission(store);
+  assert.equal(decided.stage, "worker", decided.blocked ?? "");
+  assert.equal(decided.assignment, undefined);
+  const reopened = new Store(home);
+  let next: Mission;
+  try {
+    next = await advanceDelegatedMission(reopened);
+    assert.equal(reopened.events().filter(e => e.kind === "orchestrator_decision").length, 1);
+    assert.equal(reopened.events().filter(e => e.kind === "agent_assigned").length, 1);
+  } finally {
+    reopened.close();
+  }
+  assert.equal(next.assignment?.feature, feature.id);
+  assert.equal(next.assignment?.decisionId, decided.delegation!.decision!.id);
+  assert.equal(next.delegation!.decision!.assignmentId, next.assignment!.id);
+  assert.equal(model.mock.callCount(), 2);
+  assert.equal(next.findings!.every(f => f.decisions.length === 1), true);
+  const stale = { ...next, revision: "new-revision" };
+  assert.throws(() => enableDelegation(store, stale), /approved/);
+});
 
 test("a fresh worker replays the saved assertion before its first model request", async (t) => {
   if (spawnSync("bwrap", ["--unshare-user", "--ro-bind", "/", "/", "--", "/bin/true"]).status !== 0)

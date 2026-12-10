@@ -346,6 +346,7 @@ export function clientFinding(
   id: string,
   action: "retry" | "dismiss" | "follow_up" | "ask",
   reason: string,
+  author = "client",
 ) {
   const f = (m.findings ?? []).find(
     (item) => item.id === id && item.revision === m.revision,
@@ -362,9 +363,9 @@ export function clientFinding(
     (action === "retry" && f.kind === "unfinished") ||
     (action === "dismiss" && f.kind === "advisory")
   )
-    decision(f, m, action, reason, "client", f.feature);
+    decision(f, m, action, reason, author, f.feature);
   else if (action === "follow_up" && f.kind === "advisory")
-    followUp(m, f, reason, "client");
+    followUp(m, f, reason, author);
   else throw new Error("Unsupported decision for " + f.kind);
   finishTriage(m);
   return f;

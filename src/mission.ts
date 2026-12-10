@@ -12,6 +12,7 @@ import { Agent } from "./agent.ts";
 import { z } from "zod";
 import { checkout, git, gitRaw, makeRepo, readText, safePath } from "./git.ts";
 import { IncompleteWork, scrutinize, userTest, workFeature } from "./roles.ts";
+import { decideHandoff } from "./handoff-decision.ts";
 import { browserProbe, isolated, runProjectCheck } from "./sandbox.ts";
 import { validateCli } from "./cli-validation.ts";
 import {
@@ -235,7 +236,7 @@ export function savePlan(store: Store, m: Mission, milestones: Milestone[]) {
   m.baselineRevision = m.revision;
   store.saveProposal(m);
 }
-export function repositoryInventory(repo: string, m: Mission) {
+export function repositoryInventory(repo: string, m: Mission, forExcerpts = false) {
   const allowed = [
     ...m.project.productFiles,
     ...m.project.contextFiles,
@@ -251,13 +252,13 @@ export function repositoryInventory(repo: string, m: Mission) {
       );
       if (
         !match ||
-        Number(match[1]) > 32_000 ||
+        Number(match[1]) > (forExcerpts ? 1024 * 1024 : 32_000) ||
         match[2].split("/").some((part) => part.startsWith("."))
       )
         return [];
       return [match[2]];
     })
-    .slice(0, 128);
+    .slice(0, forExcerpts ? undefined : 128);
 }
 async function draft(store: Store, m: Mission) {
   const planner = new Agent(
@@ -436,7 +437,10 @@ async function runWorker(
     handoffFindings(m, error.handoff, false);
     m.stage = "triage";
     m.triageReturn = "worker";
-    store.persist(m, "incomplete_handoff", error.handoff);
+    store.persist(m, "incomplete_handoff", {
+      ...error.handoff,
+      nextOwner: m.delegation?.revision === m.revision ? "orchestrator" : undefined,
+    });
     return;
   }
   m.handoffs.push(handoff);
@@ -559,7 +563,9 @@ export async function step(
     if (expectedVersion !== undefined && expectedVersion !== m.version)
       return m;
     const assignment = m.assignment;
-    if (m.client && (!assignment || assignment.id !== assignmentId))
+    const delegatedReview = m.client && m.delegation?.revision === m.revision &&
+      !assignment && !assignmentId && (m.stage === "triage" || m.stage === "correct");
+    if (m.client && !delegatedReview && (!assignment || assignment.id !== assignmentId))
       throw new Error(
         "The active chat must dispatch an assignment for this mission",
       );
@@ -637,6 +643,8 @@ export async function step(
       if (m.stage === "worker")
         await runWorker(store, m, dispatch.id, assignment?.feature);
       else if (m.stage === "correct") await correct(store, m);
+      else if (m.stage === "triage" && delegatedReview && m.triageReturn === "worker")
+        await decideHandoff(store, m, repositoryInventory(join(store.dir, "repo.git"), m, true));
       else if (m.stage === "triage") await triage(store, m);
       else {
         const role = assignment?.role ?? m.stage,
