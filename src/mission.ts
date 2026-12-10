@@ -12,7 +12,7 @@ import { Agent } from "./agent.ts";
 import { z } from "zod";
 import { checkout, git, gitRaw, makeRepo, readText, safePath } from "./git.ts";
 import { IncompleteWork, scrutinize, userTest, workFeature } from "./roles.ts";
-import { decideHandoff } from "./handoff-decision.ts";
+import { decideHandoff, remainingDelegatedCorrections } from "./handoff-decision.ts";
 import { browserProbe, isolated, runProjectCheck } from "./sandbox.ts";
 import { validateCli } from "./cli-validation.ts";
 import {
@@ -462,6 +462,8 @@ export function failedResults(m: Mission) {
   return findings;
 }
 async function correct(store: Store, m: Mission) {
+  if (m.delegation?.revision === m.revision && remainingDelegatedCorrections(store, m) <= 0)
+    throw new Error("Delegated milestone correction budget exhausted");
   const findings = failedResults(m);
   const required = [...new Set(findings.map((x) => x.id))];
   const fixture = featureTestFixture(

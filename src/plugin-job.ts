@@ -36,6 +36,7 @@ export function ensureJob(store: Store) {
   available.close();
   const env = { ...process.env };
   delete env.TASKGRAPH_MCP_TOKEN;
+  delete env.TASKGRAPH_GITHUB_READ_TOKEN;
   const child = spawn(process.execPath, [import.meta.filename, store.dir], {
     env,
     detached: true,

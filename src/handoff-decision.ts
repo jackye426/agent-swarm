@@ -7,6 +7,14 @@ import { gitRaw, safePath } from "./git.ts";
 import type { Store } from "./store.ts";
 import type { Handoff, Mission } from "./types.ts";
 
+export function remainingDelegatedCorrections(store: Store, m: Mission) {
+  const decisions = store.db.prepare(`SELECT count(*) AS n FROM events WHERE kind='orchestrator_decision'
+    AND json_extract(data,'$.revision')=? AND json_extract(data,'$.milestone')=?`)
+    .get(m.revision, m.milestone)!;
+  return m.project.maxCorrections - Number(decisions.n) -
+    m.corrections.filter(f => f.milestoneIndex === m.milestone).length;
+}
+
 // Called under the native dispatch lease. Triage and the handoff row were saved together.
 export async function decideHandoff(store: Store, m: Mission, inventory: string[]) {
   const row = store.db.prepare(`SELECT seq,data FROM events WHERE kind='incomplete_handoff'
@@ -17,11 +25,8 @@ export async function decideHandoff(store: Store, m: Mission, inventory: string[
     throw new Error("No delegated handoff for this revision and commit");
   const h: Handoff = JSON.parse(String(row.data));
   if (!h.attempt) throw new Error("Missing source assignment on handoff");
-  const previous = store.db.prepare(`SELECT count(*) AS n FROM events WHERE kind='orchestrator_decision'
-    AND json_extract(data,'$.revision')=? AND json_extract(data,'$.milestone')=?`)
-    .get(m.revision, m.milestone)!;
-  if (Number(previous.n) >= m.project.maxCorrections)
-    throw new Error("Handoff correction budget exhausted");
+  const remaining = remainingDelegatedCorrections(store, m);
+  if (remaining <= 0) throw new Error("Delegated milestone correction budget exhausted");
   const findings = (m.findings ?? []).filter(f =>
     f.revision === m.revision && f.kind !== "required" && !f.decisions.length);
   if (!findings.length) throw new Error("No open handoff findings");
@@ -40,7 +45,7 @@ export async function decideHandoff(store: Store, m: Mission, inventory: string[
       commands: h.commands.map(c => ({ ...c, output: c.output.slice(-2300) })), tests: h.tests,
       patchEvidence: h.patchEvidence, patch: patch?.slice(0, 24000) },
     findings, priorDecision: m.delegation.decision,
-    remainingCorrectionTurns: m.project.maxCorrections - Number(previous.n), inventory,
+    remainingCorrectionTurns: remaining, inventory,
   };
   const request = await agent.ask(
     "Select relevant source excerpts to inspect on the accepted commit. Use a literal needle to locate the relevant code in a large file. Empty needle reads the beginning.\n" +
