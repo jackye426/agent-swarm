@@ -87,6 +87,7 @@ export class Agent {
       model: this.model,
       effort: this.effort,
       candidate: m.head,
+      assignment:m.assignment?.id,
       revision: m.revision,
     });
   }

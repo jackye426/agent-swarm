@@ -1,3 +1,4 @@
+import { submitOrder, type WorkflowChoice } from "./workflow.ts";
 import { createHash, randomUUID } from "node:crypto";
 import { mkdirSync, readFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
@@ -26,7 +27,7 @@ import { activeWorker, missionMessages, openQuestions, postMessage, type Message
 import { registerMission } from "./registry.ts";
 import { missionReview } from "./review.ts";
 import { Store } from "./store.ts";
-import { QuestionEvents } from "./question-events.ts";
+import { QuestionEvents, workflowEvent } from "./question-events.ts";
 import type {
   DispatchRole,
   Mission,
@@ -75,6 +76,7 @@ function view(store: Store, assignmentId?: string, paths?: string[]) {
     const m = store.readState();
     const messages = m.approved ? missionMessages(store, m.approved) : [];
     const worker = m.project && m.approved ? activeWorker(store) : undefined;
+    const parallelWorkers=m.order?.assignments?.filter(a=>a.role==="worker").map(a=>a.id)??[];
     const planning = !m.project
       ? {
           brief: m.brief,
@@ -90,9 +92,9 @@ function view(store: Store, assignmentId?: string, paths?: string[]) {
       mission_id: m.id,
       version: m.version,
       conversation: { latest: messages.slice(-5), open_questions: openQuestions(messages)
-        .filter(q => q.assignment === null || q.assignment === worker?.id).map(q =>
+        .filter(q => q.assignment === null || q.assignment === worker?.id || parallelWorkers.includes(q.assignment)).map(q =>
         ({ id: q.id, assignment: q.assignment, sender: q.sender, text: q.text })) },
-      orchestration: m.client && !("delegation" in m && m.delegation?.revision === m.revision) ? "client" : "runner",
+      orchestration: m.client && !("delegation" in m && m.delegation?.revision === m.revision) ? "client" : "hosted-orchestrator",
       ...planning,
       project: m.routing?.project ?? m.client?.project,
       stage: m.stage,
@@ -129,6 +131,8 @@ export class PluginRunner {
   index: DatabaseSync;
   catalog: ProjectCatalog;
   questions: QuestionEvents;
+  observations: QuestionEvents;
+  private observationDb: DatabaseSync;
   constructor(configPath: string) {
     const base = dirname(resolve(configPath));
     this.config = configSchema.parse(
@@ -160,6 +164,8 @@ export class PluginRunner {
       this.state,
       this.index,
     );
+    this.observationDb = new DatabaseSync(join(this.state,"observation-events.sqlite"));
+    this.observations = new QuestionEvents(this.observationDb,id=>this.open(id),undefined,workflowEvent);
     this.questions = new QuestionEvents(this.index, id => this.open(id));
   }
   open(id: string) {
@@ -174,6 +180,7 @@ export class PluginRunner {
   }
   recover() {
     this.questions.recover();
+    this.observations.recover();
     for (const row of this.index
       .prepare("SELECT mission FROM requests")
       .all()) {
@@ -366,6 +373,14 @@ export class PluginRunner {
       store.close();
     }
   }
+  async workflow(id: string, version: number, revision: string, request: string, choice: WorkflowChoice) {
+    const store = this.open(id);
+    try {
+      const order = await submitOrder(store, {id:request, version, revision, by:"mission-control", choice});
+      ensureJob(store);
+      return order;
+    } finally { store.close(); }
+  }
   async delegate(id: string, version: number, revision: string) {
     const store = this.open(id);
     try {
@@ -470,6 +485,7 @@ export class PluginRunner {
           approved: report.approved,
           through_event: report.throughEvent,
           model_calls: usage,
+          workflow_orders: store.db.prepare("SELECT seq,at,kind,data FROM events WHERE kind IN ('workflow_order','workflow_result','workflow_error','workflow_rejected') ORDER BY seq").all().map(r=>({...r,data:JSON.parse(String(r.data))})),
           handoff_decisions: store.db.prepare(
             "SELECT seq,at,data FROM events WHERE kind='orchestrator_decision' ORDER BY seq",
           ).all().map(row => ({ seq: row.seq, at: row.at, ...JSON.parse(String(row.data)) })),
@@ -483,6 +499,8 @@ export class PluginRunner {
   }
   close() {
     this.questions.close();
+    this.observations.close();
+    this.observationDb.close();
     this.index.close();
   }
 }

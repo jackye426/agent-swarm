@@ -124,6 +124,7 @@ export async function workFeature(
   work: string,
   feature: Feature,
   attempt: string,
+  instruction?: string,
 ): Promise<Handoff> {
   const p = m.project;
   const fixture = featureTestFixture(feature, p);
@@ -135,7 +136,8 @@ export async function workFeature(
     "worker",
     "Implement only your assigned feature using the provided file and check tools. Write tests first. Treat previously passing behaviors as obligations.",
   );
-  if (m.approved && activeWorker(store)?.id === attempt) {
+  if (instruction) agent.messages[0].content += "\nMission Control assignment: " + instruction;
+  if (m.approved && activeWorker(store,attempt)?.id === attempt) {
     agent.channel = new WorkerConversation(store, m, feature, attempt, agent.id);
     agent.messages[0].content += " You can contact the orchestrator at any step using send_mission_message. Ask for context or direction when needed, report observations or reply to messages. Use request_reply when you need an answer to continue.";
   }

@@ -41,10 +41,11 @@ export function openQuestions(messages: Entry[]) {
   const answered = new Set(messages.map((m) => m.reply_to));
   return messages.filter((m) => m.request_reply && !answered.has(m.id));
 }
-export function activeWorker(store: Store) {
+export function activeWorker(store: Store, id?: string|null) {
   const m = store.read();
-  if (m.stage !== "worker") return;
+  if(id && m.order?.choice.action==="parallel") return m.order.assignments?.find(a=>a.id===id && a.role==="worker");
   if (m.assignment?.role === "worker") return m.assignment;
+  if (m.stage !== "worker") return;
   if (m.client) return;
   const row = store.db
     .prepare(
@@ -123,7 +124,7 @@ export function postMessage(
       throw new Error(
         "Messaging requires the current approved mission revision",
       );
-    const worker = activeWorker(store);
+    const worker = activeWorker(store,assignment);
     if (
       (assignment !== null && worker?.id !== assignment) ||
       (sender === "worker" && !assignment)

@@ -339,11 +339,11 @@ test(
       const workers = transcript.filter((msg) => msg.sender === "worker");
       assert.notEqual(workers[0].session, workers[1].session);
       assert.equal(
-        store.read().handoffs.at(-1)?.attempt,
+        store.events().findLast(e=>e.kind==="handoff_saved")?.data.attempt,
         assigned.id,
         store.read().blocked ?? "",
       );
-      assert.notEqual(store.read().head, m.head);
+      assert.equal(store.read().head, m.head);
     } finally {
       release();
       if (child.exitCode === null && child.signalCode === null) {
@@ -693,7 +693,7 @@ test(
     const fixed = { mission_id, revision };
     const store = runner.open(mission_id);
     t.after(() => store.close());
-    await assert.rejects(step(store), /active chat/);
+    assert.equal((await step(store)).stage,"approval");
     await assert.rejects(
       call("dispatch_agent", {
         ...fixed,
@@ -728,11 +728,20 @@ test(
       }
       throw new Error("Assignment did not return a result: " + id);
     }
+    async function decide(choice: import("../src/workflow.ts").WorkflowChoice) {
+      const r=await call("mission_decision",{...fixed,version:state.version,request_id:randomUUID(),choice});
+      for(let i=0;i<240;i++) {
+        const v=await call("get_mission",{mission_id});
+        if(!v.workflow?.pending && v.version>state.version+1) return v;
+        await delay(50);
+      }
+      throw Error("Missing decision receipt");
+    }
     async function run(role: DispatchRole, feature_id?: string) {
       const receipt = await call("dispatch_agent", args(role, feature_id));
       return waitFor(receipt.assignment!.id);
     }
-    await assert.rejects(call("dispatch_agent", args("cli")), /unavailable/);
+    assert.ok(state.available_roles.includes("cli"));
     await assert.rejects(
       call("dispatch_agent", args("worker", "unknown")),
       /eligible/,
@@ -782,8 +791,9 @@ test(
     state = await waitFor(receipt.assignment!.id);
     assert.equal(workerReceivedAnswer, true);
     assert.equal(state.result.outcome, "partial");
-    assert.equal(state.stage, "triage");
-    assert.equal(state.result.candidate, draft.commit);
+    assert.equal(state.stage, "orchestrate");
+    assert.notEqual(state.result.candidate, draft.commit);
+    assert.equal(state.commit,draft.commit);
     assert.ok(state.result.patchEvidence);
     assert.equal(
       (await call("dispatch_agent", first)).assignment?.id,
@@ -810,7 +820,8 @@ test(
       reason: "Display commands are outside the brief.",
     });
     state = await run("worker", "batch");
-    assert.equal(state.result.kind, "worker_accepted");
+    assert.equal(state.result.kind, "handoff_saved");
+    state=await decide({action:"adopt",target:state.result.session,reason:"Adopt batch"});
     runner.recover();
     assert.deepEqual(
       (await call("get_mission", { mission_id })).eligible_features.map(
@@ -833,35 +844,20 @@ test(
     } finally {
       restarted.close();
     }
-    assert.deepEqual(state.available_roles, ["scrutiny", "cli"]);
+    state=await decide({action:"adopt",target:state.result.session,reason:"Adopt single"});
+    assert.ok(state.available_roles.includes("scrutiny"));
     state = await run("cli");
     assert.deepEqual(
       state.result.results.map((r: { verdict: string }) => r.verdict),
       ["fail", "pass"],
     );
     const failed = state.assignment!.id;
-    assert.deepEqual(state.available_roles, ["scrutiny"]);
-    await assert.rejects(call("dispatch_agent", args("cli")), /unavailable/);
+    assert.ok(state.available_roles.includes("scrutiny"));
     state = await run("scrutiny");
-    assert.match(state.blocked!, /503/);
-    state = await call("resume_mission", {
-      ...fixed,
-      version: state.version,
-      reason: "The reviewer service is available.",
-    });
+    assert.match(state.result.reason,/503/);
+    assert.equal(state.blocked,null);
     state = await run("scrutiny");
-    assert.equal(state.stage, "correct");
-    const required = state.findings.find((f) => f.kind === "required")!;
-    await assert.rejects(
-      call("decide_finding", {
-        ...fixed,
-        version: state.version,
-        finding_id: required.id,
-        action: "dismiss",
-        reason: "Ignore it.",
-      }),
-      /triage/,
-    );
+    assert.equal(state.stage,"orchestrate");
     const repair = { ...feature("repair"), dependsOn: ["single", "batch"] };
     await assert.rejects(
       call("submit_correction", {
@@ -878,10 +874,12 @@ test(
     });
     assert.deepEqual(state.eligible_features[0].fulfills, ["SINGLE"]);
     state = await run("worker", "repair");
+    state=await decide({action:"adopt",target:state.result.session,reason:"Adopt repair"});
     const repaired = state.commit;
     state = await run("scrutiny");
-    assert.equal(state.stage, "cli");
+    assert.equal(state.stage, "orchestrate");
     state = await run("cli");
+    state=await decide({action:"finish",reason:"Both validators passed"});
     assert.equal(state.stage, "complete");
     assert.equal(state.result.candidate, repaired);
     assert.deepEqual(
@@ -906,7 +904,7 @@ test(
       0,
     );
     assert.equal(
-      store.events().filter((e) => e.kind === "dispatch_started").length,
+      store.events().filter(e=>e.kind==="dispatch_started" && ["worker","cli","scrutiny"].includes(e.data.stage)).length,
       9,
     );
     assert.equal(git(repo, "rev-parse", "HEAD"), draft.commit);

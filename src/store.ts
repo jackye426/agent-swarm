@@ -63,13 +63,14 @@ export class Store {
       .prepare("INSERT INTO events(at, kind, data) VALUES (?, ?, ?)")
       .run(new Date().toISOString(), kind, JSON.stringify(data));
   }
-  persist(m: MissionState, kind: string, data: unknown = {}) {
+  persist(m: MissionState, kind: string, data: unknown = {}, related: {kind:string;data:unknown}[] = []) {
     m.version++;
     this.transaction(() => {
       this.db
         .prepare("INSERT OR REPLACE INTO state(id, body) VALUES (1, ?)")
         .run(JSON.stringify(m));
       this.event(kind, data);
+      for(const row of related) this.event(row.kind,row.data);
     });
   }
   events(after = 0) {
@@ -117,7 +118,7 @@ export class Store {
         .prepare("UPDATE state SET body=? WHERE id=1")
         .run(JSON.stringify(m));
       this.db.exec("DELETE FROM prepared");
-      this.event("worker_accepted", m.handoffs.at(-1));
+      this.event("worker_accepted", {...m.handoffs.at(-1),acceptedHead:m.head});
     });
   }
   close() {

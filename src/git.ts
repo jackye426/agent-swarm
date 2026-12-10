@@ -57,9 +57,10 @@ export function makeRepo(dir: string, source: string, branch: string) {
   );
   return head;
 }
-export function checkout(dir: string, sha: string) {
+export function checkout(dir: string, sha: string, slot = "work") {
+  if (!/^(?:work|assignment-[a-f0-9-]{36})$/.test(slot)) throw Error("Invalid checkout slot");
   const bare = join(dir, "repo.git"),
-    work = join(dir, "work");
+    work = join(dir, slot);
   if (existsSync(work)) git(bare, "worktree", "remove", "--force", work);
   git(bare, "worktree", "prune");
   git(bare, "worktree", "add", "--quiet", "--detach", work, sha);

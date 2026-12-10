@@ -75,36 +75,7 @@ export function restoreRetry(
     )
   )
     return;
-  if (
-    !/^[a-zA-Z0-9-]+$/.test(source.session) ||
-    source.patchEvidence !== "evidence/" + source.session + "/attempt.patch"
-  )
-    throw new Error("Invalid retry evidence path");
-  const patch = safePath(store.dir, source.patchEvidence);
-  // Worker edits can only create or modify regular text files.
-  if (
-    /^(?:old mode |new mode |deleted file mode |rename |copy |GIT binary patch|new file mode (?!100644$))/m.test(
-      readFileSync(patch, "utf8"),
-    )
-  )
-    throw new Error("Unsupported retry patch metadata");
-  const allowed = new Set([
-    ...feature.files,
-    ...source.tests.filter((p) => m.project.testFiles.includes(p)),
-  ]);
-  const paths = gitRaw(work, "apply", "--numstat", "-z", patch)
-    .split("\0")
-    .filter(Boolean)
-    .map((row) => {
-      const [, path] = /^\d+\t\d+\t(.+)$/.exec(row) ?? [];
-      if (!path || !allowed.has(path))
-        throw new Error("Retry patch exceeds approved files");
-      safePath(work, path);
-      return path;
-    });
-  if (!paths.length) throw new Error("Empty retry patch");
-  git(work, "apply", "--check", patch);
-  git(work, "apply", patch);
+  const paths = applySavedPatch(store, m, work, feature, source);
   store.event("retry_restored", {
     feature: feature.id,
     base: m.head,
@@ -138,4 +109,38 @@ export function checkRetryBase<T>(
   } finally {
     git(work, "worktree", "remove", "--force", dir);
   }
+}
+
+export function applySavedPatch(store: Store, m: Mission, work: string, feature: Feature, source: Handoff) {
+  if (
+    !/^[a-zA-Z0-9-]+$/.test(source.session) ||
+    source.patchEvidence !== "evidence/" + source.session + "/attempt.patch"
+  )
+    throw new Error("Invalid retry evidence path");
+  const patch = safePath(store.dir, source.patchEvidence);
+  // Worker edits can only create or modify regular text files.
+  if (
+    /^(?:old mode |new mode |deleted file mode |rename |copy |GIT binary patch|new file mode (?!100644$))/m.test(
+      readFileSync(patch, "utf8"),
+    )
+  )
+    throw new Error("Unsupported retry patch metadata");
+  const allowed = new Set([
+    ...feature.files,
+    ...source.tests.filter((p) => m.project.testFiles.includes(p)),
+  ]);
+  const paths = gitRaw(work, "apply", "--numstat", "-z", patch)
+    .split("\0")
+    .filter(Boolean)
+    .map((row) => {
+      const [, path] = /^\d+\t\d+\t(.+)$/.exec(row) ?? [];
+      if (!path || !allowed.has(path))
+        throw new Error("Retry patch exceeds approved files");
+      safePath(work, path);
+      return path;
+    });
+  if (!paths.length) throw new Error("Empty retry patch");
+  git(work, "apply", "--check", patch);
+  git(work, "apply", patch);
+  return paths;
 }

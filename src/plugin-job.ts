@@ -9,7 +9,7 @@ import type { Mission } from "./types.ts";
 
 function runnable(m: Mission) {
   return (
-    (!m.client || !!m.assignment || m.delegation?.revision === m.approved) &&
+    (!m.client || !!m.order || !!m.assignment || m.delegation?.revision === m.approved) &&
     !m.paused &&
     !m.blocked &&
     m.stage !== "approval" &&

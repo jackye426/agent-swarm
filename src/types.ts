@@ -227,6 +227,7 @@ export type Finding = {
   }[];
 };
 export type Stage =
+  | "orchestrate"
   | "draft"
   | "approval"
   | "worker"
@@ -266,6 +267,7 @@ export interface Mission {
     reviewerProfile: string;
     perMissionScope?: boolean;
   };
+  order?: import("./workflow.ts").Order;
   assignment?: Assignment;
   delegation?: { revision: string; decision?: HandoffDecision };
   firstValidator?: Report["role"];

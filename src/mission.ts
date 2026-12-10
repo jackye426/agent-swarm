@@ -9,40 +9,28 @@ import {
 } from "node:fs";
 import { basename, dirname, join, resolve, sep } from "node:path";
 import { Agent } from "./agent.ts";
-import { ConversationPaused } from "./worker-conversation.ts";
 import { z } from "zod";
 import { checkout, git, gitRaw, makeRepo, readText, safePath } from "./git.ts";
-import { IncompleteWork, scrutinize, userTest, workFeature } from "./roles.ts";
-import { decideHandoff, remainingDelegatedCorrections } from "./handoff-decision.ts";
+import { IncompleteWork, workFeature } from "./roles.ts";
 import { browserProbe, isolated, runProjectCheck } from "./sandbox.ts";
-import { validateCli } from "./cli-validation.ts";
 import {
   approveScope,
   decision,
-  handoffFindings,
-  reportFindings,
   resolveFinding,
-  triage,
-  validateGate,
   validationRole,
   waitingReason,
 } from "./findings.ts";
 import { Store } from "./store.ts";
-import { observeFixture } from "./node-test.ts";
 import {
   assertionSchema,
   cliAssertionSchema,
   contractSchema,
   currentReport,
   decompositionSchema,
-  dueAssertions,
-  featureSchema,
-  featureTestFixture,
   initialScope,
   projectSchema,
   unique,
   validatePlan,
-  validateResults,
   type DispatchRole,
   type Feature,
   type Mission,
@@ -199,11 +187,8 @@ function checkApprovalBaseline(store: Store, m: Mission, work: string) {
     `Command: ${JSON.stringify(command)}`,
     output.trim() || "(no output)",
   ].join("\n");
-  m.stage = "draft";
-  m.revision = "";
   delete m.baselineRevision;
-  m.milestones = [];
-  m.blocked = reason;
+  m.stage="draft"; m.blocked=reason;
   store.persist(m, "approval_baseline_failed", evidence);
   throw new Error(reason);
 }
@@ -227,6 +212,8 @@ export function savePlan(store: Store, m: Mission, milestones: Milestone[]) {
   if (m.client && !m.routing)
     throw new Error("Pin the worker and reviewer routes before approval");
   validatePlan(m.contract, milestones, m.project);
+  m.milestones = milestones;
+  m.revision = proposalDigest(m);
   const work = checkout(store.dir, m.head);
   checkApprovalBaseline(store, m, work);
   if (m.client) preflight(store, m, work);
@@ -392,26 +379,23 @@ export function availableRoles(m: Mission): DispatchRole[] {
     m.approved !== m.revision
   )
     return [];
-  if (m.stage === "worker") return ["worker"];
-  if (m.stage === "scrutiny" || m.stage === "browser" || m.stage === "cli") {
-    const validators = ["scrutiny", validationRole(m)] as const;
-    return validators.filter((role) => role !== m.firstValidator);
-  }
-  return [];
+  if (m.stage === "complete" || m.order) return [];
+  return ["worker","scrutiny",validationRole(m)];
 }
-async function runWorker(
+export async function collectWorker(
   store: Store,
   m: Mission,
   attempt: string,
-  featureId?: string,
+  featureId: string,
+  instruction?: string,
+  slot?:string,
 ) {
-  const ready = eligibleFeatures(m);
-  const feature = featureId ? ready.find((f) => f.id === featureId) : ready[0];
+  const feature = currentFeatures(m).find(f => f.id === featureId);
   if (!feature) throw new Error("No eligible feature for this assignment");
-  let handoff;
-  const work = checkout(store.dir, m.head);
+
+  const work = checkout(store.dir, m.head, slot);
   try {
-    handoff = await workFeature(store, m, work, feature, attempt);
+    return await workFeature(store, m, work, feature, attempt, instruction);
   } catch (error) {
     if (!(error instanceof IncompleteWork)) throw error;
     const attempted = [...feature.files, ...error.handoff.tests].filter((p) =>
@@ -435,21 +419,8 @@ async function runWorker(
         error.handoff.patchEvidence = path;
       }
     }
-    handoffFindings(m, error.handoff, false);
-    m.stage = "triage";
-    m.triageReturn = "worker";
-    store.persist(m, "incomplete_handoff", {
-      ...error.handoff,
-      nextOwner: m.delegation?.revision === m.revision ? "orchestrator" : undefined,
-    });
-    return;
+    return error.handoff;
   }
-  m.handoffs.push(handoff);
-  m.head = handoff.candidate;
-  handoffFindings(m, handoff, true);
-  if (!eligibleFeatures(m).length) m.stage = "scrutiny";
-  store.prepare(m, handoff);
-  recoverPrepared(store);
 }
 export function failedResults(m: Mission) {
   const fixes = m.corrections.filter((f) => f.milestoneIndex === m.milestone);
@@ -461,47 +432,6 @@ export function failedResults(m: Mission) {
   ].flatMap((r) => r?.results.filter((x) => x.verdict === "fail") || []);
   if (!findings.length) throw new Error("No actionable findings");
   return findings;
-}
-async function correct(store: Store, m: Mission) {
-  if (m.delegation?.revision === m.revision && remainingDelegatedCorrections(store, m) <= 0)
-    throw new Error("Delegated milestone correction budget exhausted");
-  const findings = failedResults(m);
-  const required = [...new Set(findings.map((x) => x.id))];
-  const fixture = featureTestFixture(
-    { fulfills: required, fixFor: m.head },
-    m.project,
-  );
-  const planner = new Agent(
-    store,
-    m,
-    "orchestrator",
-    "Turn independent findings into one narrowly scoped corrective feature. Keep the original contract and all earlier behavior.",
-  );
-  const work = checkout(store.dir, m.head);
-  const product = Object.fromEntries(
-    m.project.productFiles.map((p) => [p, readText(work, p, true)]),
-  );
-  const completed = m.handoffs
-    .filter((h) => h.revision === m.revision)
-    .map((h) => h.feature.id);
-  const proposal = await planner.ask(
-    "Design a uniquely named corrective feature that resolves the supplied findings. Describe the behavior at the actual inputs observed on this candidate. Choose the responsible product files and describe how to verify the change. The runner attaches the failed assertion IDs and candidate commit. Use only completed features as dependencies.\n" +
-      JSON.stringify({
-        contract: m.contract,
-        failedAssertionIds: required,
-        findings,
-        observedExamples: fixture ? observeFixture(work, fixture) : undefined,
-        product,
-        completed,
-        skills: Object.keys(m.project.skills),
-      }),
-    featureSchema.omit({ fulfills: true }).extend({
-      skill: z.enum(Object.keys(m.project.skills)),
-      files: z.array(z.enum(m.project.productFiles)).min(1),
-      dependsOn: z.array(z.enum(completed)),
-    }),
-  );
-  saveCorrection(store, m, proposal, required, planner.id);
 }
 export function saveCorrection(
   store: Store,
@@ -549,7 +479,6 @@ export function saveCorrection(
         author,
         feature.id,
       );
-  m.stage = "worker";
   store.persist(m, "corrective_feature", {
     ...m.corrections.at(-1),
     revision: m.revision,
@@ -560,150 +489,31 @@ export async function step(
   expectedVersion?: number,
   assignmentId?: string,
 ) {
+  const state = store.read();
+  if (expectedVersion !== undefined && state.version !== expectedVersion) return state;
+  if (state.approved === state.revision && state.approved && state.stage !== "draft") {
+    const { advanceWorkflow } = await import("./workflow.ts");
+    return advanceWorkflow(store, expectedVersion, assignmentId);
+  }
   return store.exclusive(async () => {
-    recoverPrepared(store);
     const m = store.read();
-    if (expectedVersion !== undefined && expectedVersion !== m.version)
-      return m;
-    const assignment = m.assignment;
-    const delegatedReview = m.client && m.delegation?.revision === m.revision &&
-      !assignment && !assignmentId && (m.stage === "triage" || m.stage === "correct");
-    if (m.client && !delegatedReview && (!assignment || assignment.id !== assignmentId))
-      throw new Error(
-        "The active chat must dispatch an assignment for this mission",
-      );
-    if (
-      store.db.prepare("SELECT 1 FROM signal WHERE name='pause'").get() &&
-      !m.paused
-    ) {
-      m.paused = true;
-      store.persist(m, "paused");
+    if (!m.paused && store.db.prepare("SELECT 1 FROM signal WHERE name='pause'").get()) {
+      m.paused=true; store.persist(m,"paused");
     }
-    if (
-      m.paused ||
-      m.blocked ||
-      m.stage === "approval" ||
-      m.stage === "complete"
-    )
+    if (m.paused || m.blocked || m.stage === "approval" || m.stage === "complete") return m;
+    if (m.client) throw new Error("The active chat owns this Mission Control decision");
+    if(m.stage!=="draft") {
+      m.blocked="An approved proposal revision is required";
+      store.persist(m,"blocked",{stage:m.stage,reason:m.blocked});
       return m;
-    const previous = store.db
-      .prepare(
-        "SELECT kind,data FROM events WHERE kind IN ('dispatch_started','dispatch_finished','dispatch_interrupted') ORDER BY seq DESC LIMIT 1",
-      )
-      .get();
-    const interrupted = previous && previous.kind !== "dispatch_finished"
-      ? JSON.parse(String(previous.data)) : undefined;
-    if (previous?.kind === "dispatch_started")
-      store.event("dispatch_interrupted", interrupted);
-    const dispatch = {
-      id: assignment?.id ?? randomUUID(),
-      stage: assignment?.role ?? m.stage,
-      candidate: m.head,
-      revision: m.revision,
-      feature:
-        assignment?.feature ??
-        (m.stage === "worker" ? eligibleFeatures(m)[0]?.id : undefined),
-    };
-    if (!assignment && dispatch.stage === "worker" &&
-      interrupted?.stage === dispatch.stage && interrupted.candidate === dispatch.candidate &&
-      interrupted.revision === dispatch.revision && interrupted.feature === dispatch.feature) {
-      dispatch.id = interrupted.id;
     }
-    store.event("dispatch_started", dispatch);
-    const heartbeat = setInterval(
-      () => store.event("heartbeat", dispatch),
-      15_000,
-    ).unref();
-    let suspended = false;
     try {
-      // The outcome and removal of its assignment share the same durable checkpoint.
-      // A process lost before that checkpoint can recover only this assignment.
-      delete m.assignment;
-      if (
-        assignment &&
-        (assignment.candidate !== m.head ||
-          assignment.revision !== m.revision ||
-          !availableRoles(m).includes(assignment.role))
-      )
-        throw new Error("The assigned role, revision or candidate is stale");
-      if (m.stage === "draft") {
-        await draft(store, m);
-        return m;
-      }
-      if (
-        !m.approved ||
-        m.approved !== m.revision ||
-        proposalDigest(m) !== m.revision
-      )
-        throw new Error("An approved proposal revision is required");
-      if (
-        git(
-          join(store.dir, "repo.git"),
-          "rev-parse",
-          "refs/heads/" + m.branch,
-        ) !== m.head
-      )
-        throw new Error("Mission branch differs from the accepted commit");
-      if (m.stage === "worker")
-        await runWorker(store, m, dispatch.id, assignment?.feature);
-      else if (m.stage === "correct") await correct(store, m);
-      else if (m.stage === "triage" && delegatedReview && m.triageReturn === "worker")
-        await decideHandoff(store, m, repositoryInventory(join(store.dir, "repo.git"), m, true));
-      else if (m.stage === "triage") await triage(store, m);
-      else {
-        const role = assignment?.role ?? m.stage,
-          work = checkout(store.dir, m.head);
-        const report =
-          role === "scrutiny"
-            ? await scrutinize(store, m, work)
-            : role === "cli"
-              ? validateCli(store, m, work)
-              : await userTest(store, m, work);
-        const ids = dueAssertions(m).map((a) => a.id);
-        if (assignment) report.assignment = assignment.id;
-        validateResults(ids, report.results);
-        m.reports.push(report);
-        reportFindings(m, report);
-        if (report.results.some((r) => r.verdict === "inconclusive")) {
-          if (assignment) m.stage = report.role;
-          m.blocked =
-            "Validation was inconclusive. Inspect the assertion observations and resume after resolving the blocker.";
-        } else if (assignment) {
-          if (m.firstValidator) {
-            delete m.firstValidator;
-            validateGate(m);
-          } else {
-            m.firstValidator = report.role;
-            m.stage = role === "scrutiny" ? validationRole(m) : "scrutiny";
-          }
-        } else if (role === "scrutiny") m.stage = validationRole(m);
-        else validateGate(m);
-        store.persist(m, "validation", report);
-      }
-      return store.read();
-    } catch (e) {
-      // Resume from the latest durable checkpoint, including a contract drafted before decomposition.
-      const durable = store.read();
-      if (e instanceof ConversationPaused) {
-        suspended = true;
-        durable.paused = true;
-        store.persist(durable, "paused", { assignment: dispatch.id });
-        return durable;
-      }
-      delete durable.assignment;
-      if (assignment) durable.stage = assignment.role;
-      durable.blocked = e instanceof Error ? e.message : String(e);
-      store.persist(durable, "blocked", {
-        assignment: assignment?.id,
-        stage: durable.stage,
-        candidate: durable.head,
-        reason: durable.blocked,
-      });
-      return durable;
-    } finally {
-      clearInterval(heartbeat);
-      store.event(suspended ? "dispatch_interrupted" : "dispatch_finished", dispatch);
+      await draft(store, m);
+    } catch (error) {
+      const latest=store.read(); latest.blocked=error instanceof Error ? error.message : String(error);
+      store.persist(latest, "blocked", { reason:latest.blocked,stage:latest.stage });
     }
+    return store.read();
   });
 }
 export async function control(store: Store, action: string, args: string[]) {
@@ -730,7 +540,7 @@ export async function control(store: Store, action: string, args: string[]) {
   return store.exclusive(async () => {
     recoverPrepared(store);
     const m = store.read();
-    if (m.assignment && ["revise", "revalidate"].includes(action))
+    if ((m.assignment || m.order) && ["revise", "revalidate"].includes(action))
       throw new Error(
         "Wait for the assigned agent before changing its revision or validation stage",
       );
@@ -749,7 +559,7 @@ export async function control(store: Store, action: string, args: string[]) {
       }
       m.approved = m.revision;
       approveScope(m);
-      m.stage = "worker";
+      m.stage = "orchestrate";
     } else if (action === "resume") {
       store.db.prepare("DELETE FROM signal WHERE name='pause'").run();
       m.paused = false;

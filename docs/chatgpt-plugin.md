@@ -4,15 +4,13 @@ Claude Code or ChatGPT acts as the orchestrator for a single operator's Linux ru
 
 ## Orchestrate from the chat
 
-For autonomous execution after approval, use `delegate_mission` with the mission ID, current version and approved revision. The job continues while the chat is disconnected. A partial handoff gives the runner's orchestrator a turn to inspect the source and outstanding findings. Its decision and the next worker assignment share a decision ID in the journal. Read the latest decision, remaining findings and assignment with `get_mission`.
+For autonomous execution after approval, use `delegate_mission` with the mission ID, current version and approved revision. The job continues while the chat is disconnected. The hosted orchestrator reads the mission record, chooses assignments and records its reasons. Each execution receipt identifies its order and candidate.
 
 1. Use `open_mission` with the brief, registered project, reviewer profile and a unique request ID. The chat can inspect the repository before worker credentials are configured. Read the manifest and repository instructions. Use `get_mission` with up to four inventory paths to inspect the accepted commit.
 2. Write the assertions, milestones and scoped features. Call `submit_plan` with the current mission version. The runner checks the plan scope and executes the manifest's exact worker `check` on a clean checkout of the pinned commit, in the worker sandbox. It also preflights the application. If the baseline fails, the mission stays in draft and the error reports the commit, argument list, exit status or execution error, and captured output. Reopen `get_mission` for the diagnostic and current version before correcting the plan. Present the returned revision only after the checks pass, then call `approve_and_start` after the operator approves it.
-3. Call `dispatch_agent` with the approved revision and current version. Pick one eligible feature for a worker, or choose an available verifier. `scrutiny` uses the pinned reviewer profile. The project determines whether the other check runs in Chromium or the CLI.
-4. Read `get_mission` until the assignment returns a handoff, validation report or blocker. Use `assignment_id` to retrieve a specific result later. An identical dispatch retry returns the original assignment. A conflicting decision from a stale client requires a fresh read.
-5. Decide unfinished work or advisories with `decide_finding`. After a failed milestone, author a repair with `submit_correction`, dispatch it, and send the repaired commit through both validators. Operational failures can be resumed with a recorded reason through `resume_mission`. Review the final evidence with `review_mission`.
-
-The chat makes the orchestration decisions through MCP. TaskGraph runs the child roles in independent sessions on its configured model routes. For an explicitly unattended mission, `plan_mission` delegates planning and subsequent dispatches to the runner.
+3. Use `mission_decision` with the approved revision, current version, a unique request ID and a reason. Choose a worker, an independent review on a specific checkpoint, or a parallel group. Reuse the same request ID on transport retry.
+4. Read `get_mission.workflow` for saved handoffs, metering, exact candidates, findings and validation reports. A partial handoff can be reviewed before adoption. Rejected orders return the reason. The orchestrator decides whether to correct, retry, escalate or adopt.
+5. Request `advance` or `finish` when the adopted commit has the required independent evidence. A chat-led mission can subscribe to `mission.observation` to receive work and verification receipts while disconnected.
 
 ## Wake Mission Control on a worker question
 

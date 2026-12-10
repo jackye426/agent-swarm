@@ -1,7 +1,8 @@
 import { randomUUID } from "node:crypto";
 import { join } from "node:path";
 import { z } from "zod";
-import { clientFinding } from "./findings.ts";
+import { decision } from "./findings.ts";
+import { workflowView } from "./workflow.ts";
 import { gitRaw } from "./git.ts";
 import {
   availableRoles,
@@ -35,7 +36,7 @@ export const decisionSchema = z.object({
 
 export function checkClientVersion(m: Mission, version: number) {
   if (!m.client) throw new Error("This mission uses the unattended runner");
-  if (m.version !== version || m.assignment)
+  if (m.version !== version || m.assignment || m.order)
     throw new Error(
       "The mission has changed or an agent is assigned. Reopen get_mission.",
     );
@@ -57,7 +58,7 @@ export function submitCorrection(
   m: Mission,
   feature: z.infer<typeof repairSchema>,
 ) {
-  if (m.stage !== "correct" || m.blocked)
+  if (!m.approved || m.blocked)
     throw new Error(
       "A repair requires failed validation on the approved candidate",
     );
@@ -69,7 +70,10 @@ export function decideFinding(
   m: Mission,
   input: z.infer<typeof decisionSchema>,
 ) {
-  const f = clientFinding(m, input.finding_id, input.action, input.reason);
+  const f=m.findings?.find(f=>f.id===input.finding_id && f.revision===m.revision);
+  if(!f) throw Error("Unknown finding");
+  decision(f,m,input.action,input.reason,"mission-control",f.feature);
+  if(input.action==="ask") m.blocked=input.reason;
   store.persist(m, "findings_decided", [
     {
       id: f.id,
@@ -191,18 +195,20 @@ export function clientView(
       .prepare(
         `
       SELECT kind,data FROM events WHERE
-        (kind IN ('worker_accepted','incomplete_handoff') AND json_extract(data,'$.attempt')=?)
+        (kind IN ('worker_accepted','incomplete_handoff','handoff_saved') AND json_extract(data,'$.attempt')=?)
+        OR (kind='workflow_error' AND json_extract(data,'$.id')=?)
         OR (kind IN ('validation','blocked') AND json_extract(data,'$.assignment')=?)
       ORDER BY seq DESC LIMIT 1
     `,
       )
-      .get(assignment.id, assignment.id);
+      .get(assignment.id, assignment.id,assignment.id);
     result = outcome
       ? { kind: outcome.kind, ...JSON.parse(String(outcome.data)) }
       : null;
   }
   const roles = availableRoles(m);
   return {
+    workflow: m.approved === m.revision && m.approved ? workflowView(store, m) : undefined,
     brief: m.brief,
     contract: m.contract,
     milestones: m.milestones,
@@ -221,8 +227,7 @@ export function clientView(
     eligible_features: roles.includes("worker") ? eligibleFeatures(m) : [],
     active_assignment: m.assignment?.id ?? null,
     next_owner: m.paused || m.blocked || m.stage === "approval" ? "operator"
-      : m.stage === "complete" ? null : m.assignment?.role ??
-        (m.delegation?.revision === m.revision ? "orchestrator" : "client"),
+      : m.stage === "complete" ? null : m.assignment?.role ?? "orchestrator",
     delegation: m.delegation?.revision === m.revision ? m.delegation : undefined,
     assignment,
     result,

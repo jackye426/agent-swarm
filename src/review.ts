@@ -21,37 +21,39 @@ import type {
 
 type Events = ReturnType<Store["events"]>;
 function workerAttempts(events: Events, handoffs: Handoff[]) {
-  const dispatches: {
-    start: Events[number];
-    activity: Events;
-    interrupted?: boolean;
-  }[] = [];
-  let active: (typeof dispatches)[number] | undefined;
-  for (const e of events) {
-    if (e.kind === "dispatch_started") {
-      if (active) active.interrupted = true;
-      active =
-        e.data.stage === "worker" ? { start: e, activity: [] } : undefined;
-      if (active) dispatches.push(active);
-    } else if (
-      e.kind === "dispatch_finished" ||
-      e.kind === "dispatch_interrupted"
-    ) {
-      if (active) active.interrupted = e.kind === "dispatch_interrupted";
-      active = undefined;
-    } else if (active) active.activity.push(e);
+  type Dispatch = {start:Events[number]; activity:Events; interrupted?:boolean};
+  const dispatches:Dispatch[]=[];
+  const active=new Map<string,Dispatch>();
+  const sessions=new Map<string,Dispatch>();
+  for(const e of events) {
+    if(e.kind==="dispatch_started" && e.data.stage==="worker"){
+      const prior=active.get(e.data.id);
+      if(prior)prior.interrupted=true;
+      const d={start:e,activity:[]}; active.set(e.data.id,d);dispatches.push(d); continue;
+    }
+    if(e.kind==="dispatch_finished" || e.kind==="dispatch_interrupted"){
+      const d=active.get(e.data.id);
+      if(d){d.interrupted=e.kind==="dispatch_interrupted";active.delete(e.data.id);}
+      continue;
+    }
+    const d=active.get(e.data.attempt??e.data.assignment)??sessions.get(e.data.session)??(active.size===1?[...active.values()][0]:undefined);
+    if(d){
+      if(e.kind==="session_started" && e.data.role==="worker")sessions.set(e.data.session,d);
+      d.activity.push(e);
+    }
   }
   return dispatches.map(({ start, activity, interrupted }) => {
     const session = activity.find(
       (e) => e.kind === "session_started" && e.data.role === "worker",
     )?.data.session;
-    const accepted = handoffs.find((h) => h.session === session);
+    const accepted = handoffs.find((h) => h.attempt === start.data.id || h.session === session);
     const returned = activity.find((e) =>
-      ["worker_accepted", "incomplete_handoff", "worker_prepared"].includes(
+      ["worker_accepted", "incomplete_handoff", "handoff_saved", "worker_prepared"].includes(
         e.kind,
       ),
     );
-    const handoff = accepted ?? returned?.data;
+    const saved=events.find(e=>["handoff_saved","incomplete_handoff"].includes(e.kind) && e.data.attempt===start.data.id);
+    const handoff = accepted ?? returned?.data ?? saved?.data;
     const checks = activity.filter((e) => e.kind === "worker_check");
     const feature =
       start.data.feature ??
@@ -61,7 +63,8 @@ function workerAttempts(events: Events, handoffs: Handoff[]) {
       checks[0]?.data.feature;
     let status = "running";
     if (accepted) status = "accepted";
-    else if (returned?.kind === "incomplete_handoff") status = "incomplete";
+    else if ((returned??saved)?.kind === "handoff_saved") status = "saved";
+    else if ((returned??saved)?.kind === "incomplete_handoff") status = "incomplete";
     else if (interrupted) status = "interrupted";
     else if (activity.some((e) => e.kind === "blocked")) status = "blocked";
     return {
@@ -72,7 +75,7 @@ function workerAttempts(events: Events, handoffs: Handoff[]) {
       feature,
       session,
       status,
-      candidate: accepted?.candidate,
+      candidate: handoff?.candidate,
       handoff,
       checks: checks.map((e) => ({ seq: e.seq, exitCode: e.data.exitCode })),
     };

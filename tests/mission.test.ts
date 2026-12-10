@@ -5,6 +5,7 @@ import {
   cpSync,
   readFileSync,
   mkdtempSync,
+  mkdirSync,
   rmSync,
   symlinkSync,
   writeFileSync,
@@ -29,7 +30,6 @@ import { cliProbe } from "../src/cli-validation.ts";
 import {
   handoffFindings,
   reportFindings,
-  validateGate,
 } from "../src/findings.ts";
 import { exportReview, missionReview } from "../src/review.ts";
 import { checkout, git, safePath } from "../src/git.ts";
@@ -99,6 +99,16 @@ import {
   type Report,
 } from "../src/types.ts";
 
+import { randomUUID } from "node:crypto";
+import { submitOrder, advanceWorkflow, verifyEvidence, type WorkflowChoice } from "../src/workflow.ts";
+
+async function perform(store: Store, choice: WorkflowChoice) {
+  const m=store.read();
+  const order={id:randomUUID(),version:m.version,revision:m.revision,by:"fixture-orchestrator",choice};
+  await submitOrder(store,order);
+  await advanceWorkflow(store);
+  return store.read();
+}
 const example = resolve(import.meta.dirname, "../examples/booking");
 const feature: Feature = {
   id: "book",
@@ -184,7 +194,8 @@ for (const mode of ["chat-led", "unattended"]) {
     assert.throws(propose, /Worker baseline failed/);
     const failed = store.read();
     assert.equal(failed.stage, "draft");
-    assert.equal(failed.revision, "");
+    assert.equal(failed.revision,proposalDigest(failed));
+    assert.deepEqual(failed.milestones,milestones);
     assert.ok(failed.blocked?.includes(m.head));
     assert.ok(failed.blocked?.includes(JSON.stringify(m.project.check)));
     assert.match(failed.blocked!, /exit 1/);
@@ -223,7 +234,7 @@ test("approval binds the exact proposal and cannot launch from a draft or a stal
   const changed = store.read();
   changed.contract.assertions[0].visibleText = "Different";
   store.persist(changed, "fixture");
-  assert.match((await step(store)).blocked || "", /approved proposal/);
+  await assert.rejects(step(store), /must be approved/);
   assert.equal(store.read().handoffs.length, 0);
 });
 test("scope edits invalidate approval while preserving the durable history", async (t) => {
@@ -312,7 +323,7 @@ test("redelivery of a dispatch version does not execute another role", async (t)
   const { store, m } = setup(t);
   await control(store, "approve", [m.revision]);
   const count = store.events().length;
-  assert.equal((await step(store, m.version)).stage, "worker");
+  assert.equal((await step(store, m.version)).stage, "orchestrate");
   assert.equal(store.events().length, count);
 });
 test("revalidation records the operator's reason and preserves the candidate and earlier findings", async (t) => {
@@ -822,8 +833,9 @@ async function exerciseWorkerRetry(t: TestContext, fullTestFile: boolean) {
     };
   });
   await control(store, "approve", [m.revision]);
-  const partial = await step(store);
-  assert.equal(partial.stage, "triage", partial.blocked ?? "");
+  const assignment={action:"work",feature:feature.id,reason:"Exercise retry",instruction:"Implement and test booking"} as const;
+  const partial = await perform(store,assignment);
+  assert.equal(partial.stage, "orchestrate", partial.blocked ?? "");
   assert.equal(partial.head, m.base);
   assert.deepEqual(partial.handoffs, []);
   assert.deepEqual(
@@ -832,8 +844,9 @@ async function exerciseWorkerRetry(t: TestContext, fullTestFile: boolean) {
   );
   const reopened = new Store(home);
   t.after(() => reopened.close());
-  const decided = await step(reopened, partial.version);
-  assert.equal(decided.stage, "worker", decided.blocked ?? "");
+  await perform(reopened,{action:"finding",finding:"F-1",disposition:"retry",reason:"Resume saved work"});
+  const decided = await perform(reopened,{action:"finding",finding:"F-2",disposition:"dismiss",reason:"Outside this contract"});
+  assert.equal(decided.stage, "orchestrate", decided.blocked ?? "");
   assert.deepEqual(
     decided.findings?.map((f) => f.decisions[0].action),
     ["retry", "dismiss"],
@@ -864,8 +877,10 @@ async function exerciseWorkerRetry(t: TestContext, fullTestFile: boolean) {
   );
   assert.equal(git(work, "status", "--porcelain"), "");
   writeFileSync(patchPath, patch);
-  const retried = await step(store, decided.version);
-  assert.equal(retried.stage, "scrutiny", retried.blocked ?? "");
+  await perform(store,assignment);
+  const savedRetry=store.events().findLast(e=>e.kind==="handoff_saved")!.data;
+  const retried=await perform(store,{action:"adopt",target:savedRetry.session,reason:"Use the verified worker output"});
+  assert.equal(retried.stage, "orchestrate", retried.blocked ?? "");
   assert.equal(
     (await step(reopened, decided.version)).version,
     retried.version,
@@ -904,7 +919,7 @@ async function exerciseWorkerRetry(t: TestContext, fullTestFile: boolean) {
   );
   assert.deepEqual(
     item.findings[0].decisions.map((d) => d.action),
-    ["retry", "verified"],
+    ["retry"],
   );
   assert.equal(item.findings[1].decisions.length, 1);
 }
@@ -927,32 +942,19 @@ test("delegated handoff decisions survive reopening and link exactly one follow-
   store.persist(m, "incomplete_handoff", h);
   await assert.rejects(advanceDelegatedMission(store), /No delegation/);
   enableDelegation(store, m);
-  const decisions = Object.fromEntries(m.findings!.map(f => [
-    f.id, { action: f.kind === "advisory" ? "follow_up" : "retry", reason: "Finish the booking flow" },
-  ]));
-  const model = t.mock.method(Agent.prototype, "ask", async (prompt: string) => {
-    if (prompt.startsWith("Select relevant")) return { reads: [{ path: "booking.mjs", needle: "book" }] };
-    assert.match(prompt, /booking\.mjs/);
-    return { instruction: "Implement the booking action", verification: "Check submission and reload",
-      dispositions: decisions };
+  const model=t.mock.method(Agent.prototype,"ask",async (prompt:string)=>{
+    assert.match(prompt,/Implement submission/);
+    return {choice:{action:"work",feature:feature.id,instruction:"Implement the booking action",reason:"Check submission and reload"}};
   });
-  const decided = await advanceDelegatedMission(store);
-  assert.equal(decided.stage, "worker", decided.blocked ?? "");
-  assert.equal(decided.assignment, undefined);
-  const reopened = new Store(home);
-  let next: Mission;
-  try {
-    next = await advanceDelegatedMission(reopened);
-    assert.equal(reopened.events().filter(e => e.kind === "orchestrator_decision").length, 1);
-    assert.equal(reopened.events().filter(e => e.kind === "agent_assigned").length, 1);
-  } finally {
-    reopened.close();
-  }
-  assert.equal(next.assignment?.feature, feature.id);
-  assert.equal(next.assignment?.decisionId, decided.delegation!.decision!.id);
-  assert.equal(next.delegation!.decision!.assignmentId, next.assignment!.id);
-  assert.equal(model.mock.callCount(), 2);
-  assert.equal(next.findings!.every(f => f.decisions.length === 1), true);
+  const decided=await advanceDelegatedMission(store);
+  assert.equal(decided.order?.choice.action,"work");
+  const reopened=new Store(home); t.after(()=>reopened.close());
+  const next=reopened.read();
+  assert.equal(next.assignment?.id,decided.order?.id);
+  assert.equal(next.assignment?.feature,feature.id);
+  assert.equal(reopened.events().filter(e=>e.kind==="workflow_order").length,1);
+  assert.equal(reopened.events().filter(e=>e.kind==="agent_assigned").length,1);
+  assert.equal(model.mock.callCount(),1);
   const stale = { ...next, revision: "new-revision" };
   assert.throws(() => enableDelegation(store, stale), /approved/);
 });
@@ -1034,42 +1036,21 @@ test("required findings survive stale proofs and ordinary operator controls; fre
   const failed = report("browser", "fail", "missing-notice");
   m.reports = [report("scrutiny", "pass", "scrutiny-1"), failed];
   reportFindings(m, failed);
-  validateGate(m);
-  store.persist(m, "validation", failed);
-  assert.equal(m.stage, "correct");
-  await assert.rejects(
-    control(store, "resolve", ["F-1", "dismiss", "works locally"]),
-    /unanswered/,
-  );
-  assert.equal(
-    (await control(store, "resume", [])).findings![0].decisions.length,
-    0,
-  );
-  m.reports.push({
-    ...report("browser", "pass", "different-revision"),
-    revision: "stale",
-  });
-  validateGate(m);
-  assert.equal(m.stage, "correct");
-  assert.equal(m.findings![0].decisions.length, 0);
-  m.reports.push(report("browser", "pass", "browser-only-rerun"));
-  validateGate(m);
-  assert.equal(m.stage, "scrutiny");
-  assert.equal(m.findings![0].decisions.length, 0);
-  m.reports.push(
-    report("scrutiny", "pass", "scrutiny-2"),
-    report("browser", "pass", "observed-notice"),
-  );
-  validateGate(m);
-  assert.equal(m.stage, "complete");
-  assert.equal(m.findings![0].decisions[0].action, "verified");
-  assert.deepEqual(m.findings![0].decisions[0].validationSessions, [
-    "scrutiny-2",
-    "observed-notice",
-  ]);
+  store.persist(m,"validation",failed);
+  assert.throws(()=>verifyEvidence(m),/failed|unresolved/);
+  await assert.rejects(control(store,"resolve",["F-1","dismiss","works locally"]),/unanswered/);
+  assert.equal((await control(store,"resume",[])).findings![0].decisions.length,0);
+  m.reports.push({...report("browser","pass","different-revision"),revision:"stale"});
+  assert.throws(()=>verifyEvidence(m),/failed|unresolved/);
+  m.reports.push(report("browser","pass","browser-only-rerun"));
+  assert.throws(()=>verifyEvidence(m),/predates/);
+  m.reports.push(report("scrutiny","pass","scrutiny-2"));
+  verifyEvidence(m);
+  assert.equal(m.findings![0].decisions.length,0);
+
 });
 
-test("retry limits survive restarts, require a reason and cannot be cleared by resume", async (t) => {
+test("repeated partial handoffs preserve the orchestrator’s decision to retry or ask for help", async (t) => {
   const { store, m } = setup(t);
   await control(store, "approve", [m.revision]);
   m.approved = m.revision;
@@ -1093,27 +1074,16 @@ test("retry limits survive restarts, require a reason and cannot be cleared by r
   m.stage = "triage";
   m.triageReturn = "worker";
   store.persist(m, "incomplete_handoff", partial("first"));
-  const retry = await step(store);
-  handoffFindings(retry, partial("second"), false);
-  retry.stage = "triage";
-  retry.triageReturn = "worker";
-  store.persist(retry, "incomplete_handoff", partial("second"));
-  const stopped = await step(store);
-  assert.match(stopped.blocked ?? "", /Resolve findings F-2/);
-  assert.equal((await control(store, "resume", [])).blocked, stopped.blocked);
-  await assert.rejects(
-    control(store, "resolve", ["F-2", "dismiss", "skip"]),
-    /Unsupported/,
-  );
-  await assert.rejects(control(store, "resolve", ["F-2", "retry"]), /reason/);
-  const resolved = await control(store, "resolve", [
-    "F-2",
-    "retry",
-    "Use the approved fixture.",
-  ]);
-  assert.equal(resolved.blocked, null);
-  assert.equal((await step(store)).stage, "worker");
-  assert.equal(resolved.findings![1].decisions.at(-1)?.by, "operator");
+  const retry=await perform(store,{action:"finding",finding:"F-1",disposition:"retry",reason:"Reproduce the failure"});
+  handoffFindings(retry,partial("second"),false);
+  store.persist(retry,"incomplete_handoff",partial("second"));
+  assert.equal(store.read().blocked,null);
+  const stopped=await perform(store,{action:"ask_operator",reason:"Please supply the required fixture"});
+  assert.equal(stopped.blocked,"Please supply the required fixture");
+  assert.equal((await control(store,"resume",[])).blocked,null);
+  const resolved=await perform(store,{action:"finding",finding:"F-2",disposition:"retry",reason:"The fixture is available"});
+  assert.equal(resolved.findings![1].decisions.at(-1)?.by,"fixture-orchestrator");
+
 });
 
 test("registry, cursor watch and a portable review work on an existing directory", (t) => {
@@ -1191,19 +1161,14 @@ test("covered review suggestions cite both passing sessions without dispatching 
     session: "review-2",
     notes: scrutiny.notes!.map((n) => ({ ...n, session: "reviewer-2" })),
   });
-  validateGate(m);
-  assert.equal(m.stage, "triage");
+  verifyEvidence(m);
   store.persist(m, "validation", browser);
-  const complete = await step(store, m.version);
-  assert.equal(complete.stage, "complete");
-  assert.equal(complete.corrections.length, 0);
-  assert.equal(complete.findings!.length, 1);
-  assert.equal(complete.findings![0].origins.length, 2);
-  assert.deepEqual(complete.findings![0].decisions[0].validationSessions, [
-    "review",
-    "browser",
-  ]);
-  assert.equal(complete.findings![0].decisions[0].action, "dismiss");
+  const decided=await perform(store,{action:"finding",finding:"F-1",disposition:"dismiss",reason:"Both independent receipts cover the suggestion"});
+  assert.equal(decided.corrections.length,0);
+  assert.equal(decided.findings![0].origins.length,2);
+  assert.equal(decided.findings![0].decisions[0].by,"fixture-orchestrator");
+  assert.equal(decided.reports.length,2);
+
 });
 test("scoped follow-ups inherit the owner and survive redelivery as one feature", async (t) => {
   const { store, m } = setup(t);
@@ -1234,20 +1199,13 @@ test("scoped follow-ups inherit the owner and survive redelivery as one feature"
   m.stage = "triage";
   m.triageReturn = "validated";
   store.persist(m, "fixture");
-  t.mock.method(Agent.prototype, "ask", async () => ({
-    "F-1": {
-      action: "follow_up",
-      reason: "Both visitors must keep their booked records.",
-    },
-  }));
-  const decided = await step(store, m.version);
-  assert.equal(decided.stage, "worker");
-  const [follow] = decided.corrections;
-  assert.equal(follow.findingId, "F-1");
-  assert.deepEqual(follow.files, feature.files);
-  assert.deepEqual(follow.fulfills, ["CONFIRM"]);
-  assert.deepEqual(follow.dependsOn, [feature.id]);
-  assert.equal((await step(store, m.version)).corrections.length, 1);
+  const decided=await perform(store,{action:"repair",reason:"Both visitors must keep their records",feature:{...feature,id:"repair-booking",dependsOn:[feature.id]}});
+  const [follow]=decided.corrections;
+  assert.deepEqual(follow.files,feature.files);
+  assert.deepEqual(follow.fulfills,["CONFIRM"]);
+  assert.deepEqual(follow.dependsOn,[feature.id]);
+  assert.equal((await step(store,m.version)).corrections.length,1);
+
 });
 test("a revised brief only supersedes an open finding when the operator approves its new scope", async (t) => {
   const { store, home, m } = setup(t);
@@ -1372,4 +1330,53 @@ test("the CLI witness checks the process result and reads fresh JSON after exit"
   assert.equal(empty.pass, false);
   assert.equal(empty.actual.records[0].error, "file missing");
   assert.equal(run("nonzero").pass, false);
+});
+
+
+test("the orchestrator can review a legacy partial in parallel before adoption and recover duplicate orders", async t=>{
+  if(spawnSync("bwrap",["--unshare-user","--ro-bind","/","/","--","/bin/true"]).status!==0) return t.skip("requires Bubblewrap");
+  const {store,m,home}=setup(t);
+  m.project.start=["node","-e","console.log('OK')"];
+  m.project.cliCases={CONFIRM:{args:[],stdin:"",exitCode:0,stdout:"OK\n",records:[]}};
+  m.contract={assertions:[{id:"CONFIRM",outcome:"A diagnostic outputs the requested evidence",evidenceCase:"CONFIRM"}]};
+  m.approved=m.revision=proposalDigest(m);
+  m.stage="triage";
+  const session=randomUUID(),attempt=randomUUID(),path="evidence/"+session+"/attempt.patch";
+  const work=checkout(home,m.base);
+  writeFileSync(join(work,"booking.mjs"),readFileSync(join(work,"booking.mjs"),"utf8")+"\n// saved checkpoint\n");
+  mkdirSync(join(home,"evidence",session),{recursive:true});
+  writeFileSync(join(home,path),git(work,"diff","HEAD")+"\n");
+  const h:Handoff={mission:m.id,revision:m.revision,feature,milestone:0,base:m.base,candidate:m.base,session,attempt,patchEvidence:path,outcome:"partial",remaining:["Obtain independent review"],completed:"Saved the evidence",issues:[],skillFeedback:{followed:true,deviations:[],suggestions:[]},commands:[],tests:[]};
+  store.persist(m,"incomplete_handoff",h);
+  const baseOrder={id:randomUUID(),by:"mission-control",version:m.version,revision:m.revision};
+  const assignment={action:"work",feature:feature.id,instruction:"Test it",reason:"Verify"} as const;
+  await assert.rejects(submitOrder(store,{...baseOrder,choice:{action:"parallel",tasks:[assignment,assignment],reason:"Test conflicts"}}),/overlapping/);
+  assert.equal(store.read().order,undefined);
+  const review={action:"review",target:session,role:"scrutiny",reason:"Review original evidence"} as const;
+  const order={...baseOrder,choice:{action:"parallel" as const,tasks:[review,{...review,role:"cli" as const}],reason:"Two independent checks"}};
+  await submitOrder(store,order);
+  const reopened=new Store(home);
+  t.after(()=>reopened.close());
+  assert.equal((await submitOrder(reopened,order)).id,baseOrder.id);
+  t.mock.method(Agent.prototype,"ask",async (prompt:string)=>{
+    assert.match(prompt,/saved checkpoint/);
+    return {summary:"Reviewed the saved patch",defects:[],coverageNotes:[]};
+  });
+  await advanceWorkflow(reopened);
+  const checked=store.read(),sha=checked.reports[0].candidate;
+  assert.deepEqual(checked.reports.map(r=>[r.role,r.candidate,r.results[0].verdict]),[["scrutiny",sha,"pass"],["cli",sha,"pass"]]);
+  assert.notEqual(sha,m.head);
+  assert.equal(checked.head,m.head);
+  assert.equal(checked.handoffs.length,0);
+  assert.equal(checked.order,undefined);
+  const refused=await perform(store,{action:"finish",reason:"Check premature signoff"});
+  assert.notEqual(refused.stage,"complete");
+  assert.equal(refused.blocked,null);
+  assert.match(store.events().findLast(e=>e.kind==="workflow_error")!.data.reason,/unadopted/);
+  const adopted=await perform(store,{action:"adopt",target:session,reason:"The independent checks passed"});
+  assert.equal(adopted.head,sha);
+  assert.equal(adopted.handoffs[0].outcome,"partial");
+  assert.equal((await perform(store,{action:"finish",reason:"Both proofs match"})).stage,"complete");
+  assert.equal((await submitOrder(reopened,order)).id,baseOrder.id);
+  assert.equal(store.events().filter(e=>e.kind==="assignment_receipt").length,2);
 });

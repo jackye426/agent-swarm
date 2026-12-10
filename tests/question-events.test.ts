@@ -5,12 +5,13 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
+import { DatabaseSync } from "node:sqlite";
 import { Store } from "../src/store.ts";
 import type { Mission } from "../src/types.ts";
 import { PluginRunner } from "../src/plugin-runner.ts";
 import { missionHttp } from "../src/mcp.ts";
 import { postMessage } from "../src/mission-messages.ts";
-import { QuestionEvents, questionEvent } from "../src/question-events.ts";
+import { QuestionEvents, questionEvent, workflowEvent } from "../src/question-events.ts";
 import {
   publicAddress,
   callbackUrl,
@@ -257,4 +258,33 @@ test("a committed worker question pushes through the MCP subscription and resume
     store.close();
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test("a persisted handoff wakes Mission Control without an active worker and replays only once",async t=>{
+  const dir=mkdtempSync(join(tmpdir(),"taskgraph-observation-"));
+  const db=new DatabaseSync(join(dir,"subscriptions.sqlite")), store=new Store(dir,true);
+  const id=randomUUID(),rev="c".repeat(64);
+  const m={id,version:0,stage:"orchestrate",approved:rev,revision:rev,client:{project:"test",reviewerProfile:"fixture"}} as Mission;
+  store.persist(m,"fixture");
+  const observed:{eventId:string;data:{sequence:number;candidate:string;observation:string}}[]=[];
+  const post:WebhookPost=async(_url,_headers,body)=>{
+    const e=JSON.parse(body);
+    if(e.type==="verification")return {status:200,body:JSON.stringify({challenge:e.challenge})};
+    observed.push(e);
+    return {status:202,body:""};
+  };
+  let events=new QuestionEvents(db,()=>new Store(dir),post,workflowEvent);
+  t.after(()=>{events.close();store.close();db.close();rmSync(dir,{recursive:true,force:true});});
+  const candidate="1".repeat(40);
+  store.event("incomplete_handoff",{revision:rev,candidate,session:randomUUID()});
+  const seq=store.events().at(-1)!.seq;
+  await events.handle("events/subscribe",{name:workflowEvent,arguments:{mission_id:id},delivery:{mode:"webhook",url:"https://example.org/mission",secret:"whsec_"+randomBytes(32).toString("base64")}});
+  for(let i=0;i<100 && !observed.length;i++)await delay(10);
+  assert.equal(observed.length,1);
+  assert.deepEqual(observed[0].data,{mission_id:id,revision:rev,sequence:seq,observation:"incomplete_handoff",candidate});
+  events.close();
+  events=new QuestionEvents(db,()=>new Store(dir),post,workflowEvent);events.recover();
+  store.event("validation",{revision:rev,candidate,role:"scrutiny"});
+  for(let i=0;i<100 && observed.length<2;i++)await delay(10);
+  assert.deepEqual(observed.map(e=>e.data.observation),["incomplete_handoff","validation"]);
 });

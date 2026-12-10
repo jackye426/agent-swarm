@@ -14,13 +14,14 @@ import {
 import type { Store } from "./store.ts";
 
 export const questionEvent = "worker.question";
+export const workflowEvent = "mission.observation";
 const filter = z.strictObject({ mission_id: z.uuid() });
 const destination = z.object({
   mode: z.literal("webhook"),
   url: z.string().max(4096),
 });
 const subscription = z.object({
-  name: z.literal(questionEvent),
+  name: z.enum([questionEvent, workflowEvent]),
   arguments: filter,
   delivery: destination,
 });
@@ -46,6 +47,12 @@ export const questionDefinition = {
   delivery: ["webhook"],
   inputSchema: schema(filter),
   payloadSchema: schema(payload),
+};
+
+export const workflowDefinition = {
+  name: workflowEvent, description: "A worker handoff, validation, failed order or milestone receipt is ready for Mission Control.",
+  delivery: ["webhook"], inputSchema: schema(filter),
+  payloadSchema: schema(z.object({mission_id:z.uuid(), revision:z.string(), sequence:z.number().int(), observation:z.string(), candidate:z.string().nullable()}))
 };
 
 type Subscription = {
@@ -92,11 +99,14 @@ export class QuestionEvents {
   private post: WebhookPost;
   private listeners = new Map<string, Listener>();
   private closed = false;
+  private topic: typeof questionEvent | typeof workflowEvent;
   constructor(
     db: DatabaseSync,
     open: (id: string) => Store,
     post: WebhookPost = postWebhook,
+    topic: typeof questionEvent | typeof workflowEvent = questionEvent,
   ) {
+    this.topic = topic;
     this.db = db;
     this.open = open;
     this.post = post;
@@ -113,13 +123,13 @@ export class QuestionEvents {
       .get(id) as Subscription | undefined;
   }
   async handle(method: string, params: unknown) {
-    if (method === "events/list") return { events: [questionDefinition] };
+    if (method === "events/list") return { events: [this.topic === questionEvent ? questionDefinition : workflowDefinition] };
     if (method !== "events/subscribe" && method !== "events/unsubscribe")
       throw new McpError(-32601, "Unknown method");
     const parsed = (
       method === "events/subscribe" ? subscribe : subscription
     ).safeParse(params);
-    if (!parsed.success)
+    if (!parsed.success || parsed.data.name !== this.topic)
       throw new McpError(-32602, "Invalid worker-question subscription");
     const mission = parsed.data.arguments.mission_id;
     let url: URL;
@@ -129,7 +139,7 @@ export class QuestionEvents {
       throw new McpError(-32602, "Invalid webhook URL");
     }
     const id = createHash("sha256")
-      .update(JSON.stringify([questionEvent, mission, url.href]))
+      .update(JSON.stringify([this.topic, mission, url.href]))
       .digest("hex");
     const store = this.open(mission);
     try {
@@ -297,35 +307,30 @@ export class QuestionEvents {
     const store = this.open(sub.mission);
     try {
       const m = store.readState();
-      if (
-        !m.client ||
-        m.stage === "complete" ||
-        (m.approved && m.delegation?.revision === m.approved)
-      ) {
+      if (!m.client || (m.approved && m.delegation?.revision === m.approved)) {
         this.remove(id);
         return;
       }
-      if (
-        m.stage !== "worker" ||
-        !m.approved ||
-        m.assignment?.role !== "worker"
-      )
-        return sub.expires;
-      const row = store.db
-        .prepare(
-          `SELECT q.seq,q.at,q.data FROM events q
+      if (!m.approved) return sub.expires;
+      const observation = this.topic === workflowEvent;
+      const workers=m.assignment?.role==="worker"?[m.assignment.id]:m.order?.assignments?.filter(a=>a.role==="worker").map(a=>a.id)??[];
+      const row = observation ? store.db.prepare(`
+        SELECT seq,at,kind,data FROM events WHERE seq>? AND json_extract(data,'$.revision')=?
+        AND kind IN ('handoff_saved','incomplete_handoff','worker_accepted','validation','workflow_error','workflow_result')
+        ORDER BY seq LIMIT 1`).get(sub.cursor,m.approved) : workers.length ?
+        store.db.prepare(`SELECT q.seq,q.at,q.kind,q.data FROM events q
         WHERE q.kind='mission_message' AND q.seq>? AND json_extract(q.data,'$.sender')='worker'
         AND json_extract(q.data,'$.request_reply')=1 AND json_extract(q.data,'$.revision')=?
-        AND json_extract(q.data,'$.assignment')=? AND NOT EXISTS (
+        AND json_extract(q.data,'$.assignment') IN (SELECT value FROM json_each(?)) AND NOT EXISTS (
           SELECT 1 FROM events r WHERE r.seq>q.seq AND r.kind='mission_message'
           AND json_extract(r.data,'$.reply_to')=json_extract(q.data,'$.id'))
-        ORDER BY q.seq LIMIT 1`,
-        )
-        .get(sub.cursor, m.approved, m.assignment.id);
-      if (!row) return sub.expires;
-      const seq = Number(row.seq),
-        question = JSON.parse(String(row.data)),
-        claim = randomUUID();
+        ORDER BY q.seq LIMIT 1`).get(sub.cursor,m.approved,JSON.stringify(workers)) : undefined;
+      if (!row) {
+        if(m.stage==="complete") { this.remove(id); return; }
+        return sub.expires;
+      }
+      const seq=Number(row.seq), event=JSON.parse(String(row.data)),claim=randomUUID();
+      const eventId=observation ? replyKey(m.id+":"+seq) : event.id;
       const exhausted = sub.pending === seq && sub.attempts >= 8;
       const attempts = sub.pending === seq ? Math.min(sub.attempts + 1, 8) : 1;
       const acquired = this.db
@@ -345,14 +350,11 @@ export class QuestionEvents {
           sub.secret,
         );
       if (!acquired.changes) return Date.now() + 100;
-      const data = {
-        mission_id: m.id,
-        revision: m.approved,
-        assignment_id: m.assignment.id,
-        worker_session: question.session,
-        message_id: question.id,
-        reply_request_id: replyKey(question.id),
-        question: question.text,
+      const data = observation ? {
+        mission_id:m.id,revision:m.approved,sequence:seq,observation:String(row.kind),candidate:event.candidate??null
+      } : {
+        mission_id:m.id,revision:m.approved,assignment_id:event.assignment,worker_session:event.session,
+        message_id:event.id,reply_request_id:replyKey(event.id),question:event.text
       };
       let status = 0;
       if (!exhausted) {
@@ -366,10 +368,10 @@ export class QuestionEvents {
               callbackUrl(sub.url),
               id,
               keys,
-              question.id,
+              eventId,
               {
-                eventId: question.id,
-                name: questionEvent,
+                eventId,
+                name: this.topic,
                 timestamp: row.at,
                 data,
                 cursor: null,
@@ -388,9 +390,9 @@ export class QuestionEvents {
         status === 425 ||
         status === 429 ||
         status >= 500;
-      store.event("question_delivery", {
-        message: question.id,
-        assignment: m.assignment.id,
+      store.event(observation ? "observation_delivery" : "question_delivery", {
+        message: eventId, sequence:seq,
+        assignment: event.assignment??event.attempt??null,
         revision: m.approved,
         attempt: attempts,
         status,

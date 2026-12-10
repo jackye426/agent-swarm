@@ -1,4 +1,6 @@
 #!/usr/bin/env node
+import { questionDefinition,workflowDefinition,workflowEvent } from "./question-events.ts";
+import { workflowChoice } from "./workflow.ts";
 import { createHash, timingSafeEqual } from "node:crypto";
 import { createServer } from "node:http";
 import { homedir } from "node:os";
@@ -31,7 +33,7 @@ export function missionServer(runner: PluginRunner) {
     { name: "taskgraph-missions", version: "0.2.0" },
     {
       instructions:
-        "Orchestrate new missions in this chat. Start with open_mission, author and submit the plan, and obtain the operator's approval of its exact revision. Dispatch one eligible agent and inspect its handoff before the next assignment. Use plan_mission only for an explicitly unattended mission.",
+        "Orchestrate new missions in this chat. Start with open_mission, author and submit the plan, and obtain the operator's approval of its exact revision. Use mission_decision to choose assignments, review saved checkpoints, adopt work and sign off. Use plan_mission only for an explicitly unattended mission.",
     },
   );
   const write = {
@@ -43,7 +45,11 @@ export function missionServer(runner: PluginRunner) {
   // The current SDK predates MCP Events but preserves additional capabilities on the wire.
   const eventCapabilities: ServerCapabilities & {events: Record<string, never>} = {events:{}};
   server.server.registerCapabilities(eventCapabilities);
-  server.server.fallbackRequestHandler = request => runner.questions.handle(request.method, request.params);
+  server.server.fallbackRequestHandler = async request => {
+    if(request.method==="events/list") return {events:[questionDefinition,workflowDefinition]};
+    const service=request.params?.name===workflowEvent?runner.observations:runner.questions;
+    return service.handle(request.method,request.params);
+  };
   const read = {
     readOnlyHint: true,
     destructiveHint: false,
@@ -148,6 +154,11 @@ export function missionServer(runner: PluginRunner) {
       response(await runner.approve(mission_id, revision)),
   );
   const approved = { mission_id: id, version, revision };
+  server.registerTool("mission_decision", {
+    description: "Record Mission Control's next decision. Read get_mission.workflow for saved worker sessions, exact candidates, independent reports and earlier orders. A review can address a partial handoff before adopting it. Use the same request_id on a transport retry.",
+    annotations: write, inputSchema: {...approved, request_id:z.uuid(), choice:workflowChoice},
+  }, async ({mission_id,version,revision,request_id,choice}) =>
+    response(await runner.workflow(mission_id,version,revision,request_id,choice)));
   server.registerTool("send_mission_message", {
     description: "Start a conversation with a worker or reply while it runs. Use assignment_id to address the active worker, or omit it for mission-wide guidance. Set reply_to to the question ID when answering. Reuse request_id on a transport retry.",
     annotations: write,
@@ -162,7 +173,7 @@ export function missionServer(runner: PluginRunner) {
   server.registerTool(
     "delegate_mission",
     {
-      description: "Delegate remaining execution of the approved revision to the runner. Its orchestrator reads partial handoffs, records decisions and dispatches workers and independent validators. Read progress in get_mission.",
+      description: "Authorize the hosted model orchestrator to own the remaining workflow decisions for this revision. Read progress in get_mission.",
       annotations: write,
       inputSchema: approved,
     },
@@ -226,9 +237,9 @@ export function missionServer(runner: PluginRunner) {
     async ({ mission_id, version, revision, reason }) =>
       response(
         await runner.editClient(mission_id, version, revision, (store, m) => {
-          if (!m.blocked || !dispatchRoles.some((role) => role === m.stage))
+          if (!m.blocked)
             throw new Error(
-              "Only a blocked worker or validation stage can be resumed here",
+              "No pending operational blocker",
             );
           m.blocked = null;
           store.persist(m, "resume", {

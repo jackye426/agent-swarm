@@ -6,26 +6,7 @@ TaskGraph Missions builds and tests local Node.js web apps and command-line tool
 
 ## How a mission runs
 
-The orchestrator turns the brief into observable assertions and groups the features that fulfill them into milestones. Approval pins the brief, contract, feature plan, project manifest and starting commit to one revision. The runner dispatches one role at a time within a mission.
-
-```mermaid
-flowchart TD
-    accTitle: Mission lifecycle
-    accDescr: After approval, workers implement one feature at a time. Scrutiny and an independent browser or CLI check validate each milestone. A failure triggers a correction and fresh validation. An inconclusive check waits for resolution.
-    subgraph plan["Plan the mission"]
-        direction LR
-        draft["Orchestrator drafts<br/>contract and milestones"] --> approve["Operator approves<br/>the revision"]
-    end
-    plan --> work["Fresh worker per feature"]
-    work -->|Milestone ready| checks
-    subgraph checks["Validate the candidate commit"]
-        direction LR
-        scrutiny["Scrutiny reruns tests<br/>and reviews diffs"] --> browser["Browser or CLI exercises<br/>approved user flows"]
-    end
-    checks -->|Both pass| advance["Start next milestone<br/>or complete mission"]
-    checks -->|Failed assertion| fix["Assign a correction<br/>and repeat both checks"]
-    checks -.->|Inconclusive| blocked["Resolve blocker<br/>and retry current check"]
-```
+The orchestrator turns the brief into observable assertions and groups the features that fulfill them into milestones. Approval pins the brief, contract, feature plan, project manifest and starting commit to one revision. Mission Control chooses the assignments, their order and which can run together. Each parallel assignment has a separate checkout and an immutable base. The runner rejects overlapping product-file claims.
 
 Both validators check the same candidate commit and approved revision. Each checks every assertion due through the current milestone, including behavior delivered earlier.
 
@@ -33,37 +14,15 @@ Both validators check the same candidate commit and approved revision. Each chec
 - **Browser validation** gives a separate session the assertions, user guide and rendered controls. It chooses actions for each assertion. Chromium runs them against a fresh app, checks the exact visible text after any required reload and saves a screenshot.
 - **CLI validation** runs each approved command in a fresh writable directory inside the sandbox. It supplies the specified arguments and stdin, captures the exit code and stdout, then opens the output files and compares the parsed JSON. Each assertion gets a JSON evidence file.
 
-The orchestrator groups the failed assertion IDs into one corrective feature tied to the failing commit. A fresh worker takes that assignment. An unavailable browser or an inconclusive observation blocks the current stage. `control DIR` shows the reason. After resolving it, use `resume DIR` followed by `run DIR` to retry. [Mission stages](src/mission.ts) · [Workers and validators](src/roles.ts)
+Each result returns to Mission Control. It can inspect the checkpoint, request a correction or another check, ask the operator, or sign off. Advancing a milestone and completing a mission require independent passes on the adopted commit. [Workflow execution](src/workflow.ts)
 
 ## Worker handoff and recovery
 
 Each worker starts from the last accepted commit in a detached worktree. Model calls run on the host. The runner applies the proposed edits and executes the tests and app in Bubblewrap, with a read-only checkout, an empty home and isolated loopback networking.
 
-```mermaid
-sequenceDiagram
-    accTitle: Accepting a worker's commit
-    accDescr: The runner requires a passing baseline, a failing regression assertion and a passing full suite. It prepares the handoff in SQLite, advances the Git branch and records the next stage.
-    participant W as Worker session
-    participant R as Runner
-    participant G as Mission Git
-    participant D as SQLite
-    R->>W: Assign feature after baseline passes
-    W-->>R: Test or fixture expectations
-    R->>W: Failing assertion and test output
-    W-->>R: Edits to approved files
-    R->>W: Suite passes, request handoff
-    W-->>R: Report completed work and issues
-    R->>G: Create candidate commit
-    R->>D: Prepare candidate and handoff
-    R->>G: Advance mission branch
-    R->>D: Accept handoff and next stage
-```
+`DIR/repo.git` holds the mission branch and the immutable handoff refs. `DIR/mission.sqlite` stores decisions, assignments, worker observations and validation receipts. A partial handoff can go directly to scrutiny and the independent CLI or browser check. Adopting an artifact moves the mission head and preserves the worker’s original outcome.
 
-`DIR/repo.git` holds the mission branch. `DIR/mission.sqlite` stores the revision, handoffs, validation reports and event log. Browser reports link to screenshots under `DIR/evidence/`.
-
-An incomplete handoff records the attempted patch, checks and remaining work. Its first retry starts at the accepted commit. Repeated failure asks the operator for a decision. Worker suggestions can become scoped follow-ups. The runner records a reason whenever it dismisses an advisory. Additional coverage suggested by scrutiny can be deferred once both validators have passed the named assertions. A required failure stays open until fresh evidence passes both checks or the operator approves a revision removing that assertion.
-
-After an interruption, run `npm run mission -- run DIR` again. The runner reconciles any prepared handoff with the Git branch before dispatching the saved stage. If it stops just after accepting the milestone's last feature, its next dispatch starts scrutiny on that commit. [Recovery logic](src/mission.ts) · [SQLite store](src/store.ts)
+A redelivered request ID returns its existing order. After interruption, run `npm run mission -- run DIR` to recover a hosted mission. Chat-led missions can subscribe to `mission.observation` for handoffs and validation receipts and `worker.question` for conversations. [Workflow execution](src/workflow.ts) · [SQLite store](src/store.ts)
 
 ## Run the booking test
 
