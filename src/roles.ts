@@ -4,9 +4,7 @@ import { randomUUID } from "node:crypto";
 import { existsSync, mkdirSync, unlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { Agent } from "./agent.ts";
-import { activeWorker } from "./mission-messages.ts";
 import { WorkerShell } from "./worker-shell.ts";
-import { WorkerConversation } from "./worker-conversation.ts";
 import { git, gitRaw, readText, safePath, writeText } from "./git.ts";
 import { checkRetryBase, reproducedRegression, restoreRegression, restoreRetry } from "./retry.ts";
 import {
@@ -139,10 +137,7 @@ export async function workFeature(
     "You are the implementation worker. The mission brief describes the orchestrator’s objective; your feature and assignment describe your work. Write tests first and preserve passing behaviors. Return your handoff with the edits in your checkout. The runner then creates the candidate commit, and the orchestrator arranges independent review.",
   );
   if (instruction) agent.messages[0].content += "\nMission Control assignment: " + instruction;
-  if (m.approved && activeWorker(store,attempt)?.id === attempt) {
-    agent.channel = new WorkerConversation(store, m, feature, attempt, agent.id);
-    agent.messages[0].content += " You can contact the orchestrator at any step using send_mission_message. Ask for context or direction when needed, report observations or reply to messages. Use request_reply when you need an answer to continue.";
-  }
+  agent.connectAssignment(m, attempt, feature.id);
   const readableModules = [
     ...new Set([
       ...feature.files,
@@ -657,6 +652,7 @@ export async function scrutinize(
   store: Store,
   m: Mission,
   work: string,
+  assignmentGuidance?: string,
 ): Promise<Report> {
   const due = dueAssertions(m),
     check = runProjectCheck(work, m.project);
@@ -670,6 +666,7 @@ export async function scrutinize(
   }));
   const projectCheck = JSON.stringify(check.command) + "\nexit " + check.exitCode + "\n" + check.output.slice(-2500);
   const cumulative = git(work, "diff", m.base, m.head, "--");
+  let lastReviewer: Agent | undefined;
   const sections = reviewSections(cumulative);
   for (const h of m.handoffs.filter(
     (h) => h.revision === m.revision && h.milestone === m.milestone,
@@ -683,9 +680,11 @@ export async function scrutinize(
         "scrutiny",
         "Independently review the feature and the cumulative change on the current candidate. A defect requires concrete code evidence that the product behaves incorrectly. Include the affected file and input. Record suggestions for additional tests in coverageNotes. An independent black-box validator exercises end-user flows. The worker suite need not duplicate that validator. Historical issues fixed later are resolved. " + claimInstructions,
       );
+      lastReviewer = reviewer;
       const review = await reviewer.ask(
         JSON.stringify({
           assertions: due,
+          assignmentGuidance,
           operatorQuestion: operatorNote(store, m, "revalidate"),
           feature: h.feature,
           changes:
@@ -780,6 +779,7 @@ export async function scrutinize(
     }
   }
   summarizeClaims(outcomes);
+  await lastReviewer?.closeConversation(outcomes);
   return {
     role: "scrutiny",
     sourceVersion: sourceVersion(m),
@@ -795,6 +795,7 @@ export async function userTest(
   store: Store,
   m: Mission,
   work: string,
+  assignmentGuidance?: string,
 ): Promise<Report> {
   const due = dueAssertions(m);
   const initial = browserProbe(work, m.project.start, [], "", false);
@@ -807,6 +808,7 @@ export async function userTest(
   const plan = await qa.ask(
     "Every assertion starts in a new empty fixture. Include all prerequisite actions in each sequence, even when another case already exercised them. Use exact accessible labels for fill, exact button names for click, and fictional names. For click/reload set unused fields to empty strings. Do not click headings, status text, or submit a form without filling it. " +
       JSON.stringify({
+        assignmentGuidance,
         guide: m.project.userGuide,
         initialScreen: initial.page,
         assertions: due,
@@ -889,6 +891,7 @@ export async function userTest(
     });
     results.push({ id: a.id, verdict, observed, evidence });
   }
+  await qa.closeConversation(results);
   return {
     role: "browser",
     session: qa.id,

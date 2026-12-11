@@ -9,7 +9,7 @@ import {
   type MessageBody,
 } from "./mission-messages.ts";
 import type { Store } from "./store.ts";
-import type { Feature, Mission } from "./types.ts";
+import type { Mission } from "./types.ts";
 
 export class ConversationPaused extends Error {}
 
@@ -23,13 +23,13 @@ export class WorkerConversation implements WorkerChannel {
   private awake = false;
   private store: Store;
   private mission: Mission;
-  private feature: Feature;
+  private feature: string | undefined;
   private attempt: string;
   private session: string;
   constructor(
     store: Store,
     mission: Mission,
-    feature: Feature,
+    feature: string | undefined,
     attempt: string,
     session: string,
   ) {
@@ -50,7 +50,7 @@ export class WorkerConversation implements WorkerChannel {
       if (
         m.assignment !== null &&
         m.assignment !== this.attempt &&
-        m.feature !== this.feature.id &&
+        (!this.feature || m.feature !== this.feature) &&
         !(m.reply_to && this.visible.has(m.reply_to))
       )
         continue;

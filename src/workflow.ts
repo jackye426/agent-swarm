@@ -447,6 +447,7 @@ async function runTask(
   const h = resolveTarget(store, m, c.target);
   const subject = {
     ...m,
+    assignment: a,
     head: h?.candidate ?? m.head,
     handoffs: [...m.handoffs],
   };
@@ -464,10 +465,10 @@ async function runTask(
   const work = checkout(store.dir, subject.head, slot);
   const r =
     c.role === "scrutiny"
-      ? await scrutinize(store, subject, work)
+      ? await scrutinize(store, subject, work, c.reason)
       : c.role === "cli"
         ? validateCli(store, subject, work)
-        : await userTest(store, subject, work);
+        : await userTest(store, subject, work, c.reason);
   validateResults(
     dueAssertions(m).map((a) => a.id),
     r.results,

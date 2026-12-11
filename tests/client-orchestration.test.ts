@@ -524,12 +524,16 @@ test(
     const questionId = randomUUID();
     let workerAsked = false;
     let workerReceivedAnswer = false;
+    const reviewGuidance = "Check both record formats on this checkpoint.";
+    const reviewAnswer = "Use the supplied examples for both formats.";
+    let reviewerAsked = false;
+    let reviewerReceived = false;
     const modelUrl = await listen(
       t,
       createServer(async (req, res) => {
         const chunks = [];
         for await (const chunk of req) chunks.push(chunk);
-        const { messages, model } = JSON.parse(
+        const { messages, model, tools } = JSON.parse(
           Buffer.concat(chunks).toString(),
         );
         const prompt: string = messages.findLast((m: { role:string; content?: string }) => m.role==="user" && m.content?.includes("\nResponse schema:")).content;
@@ -547,6 +551,20 @@ test(
             retryVerifier = false;
             res.writeHead(503).end();
             return;
+          }
+          const incoming = JSON.parse(prompt.split("\nResponse schema:")[0]);
+          if (incoming.assignmentGuidance === reviewGuidance) {
+            assert.ok(tools.some((t: {function: {name:string}}) => t.function.name === "send_mission_message"));
+            if (!reviewerAsked) {
+              reviewerAsked = true;
+              res.setHeader("content-type", "application/json");
+              res.end(JSON.stringify({choices:[{message:{tool_calls:[{id:"ask_review",function:{
+                name:"send_mission_message",arguments:JSON.stringify({text:"Which examples should I inspect?",reply_to:null,request_reply:true})
+              }}]}}]}));
+              return;
+            }
+            reviewerReceived = JSON.stringify(messages).includes(reviewAnswer);
+            assert.ok(reviewerReceived);
           }
           reply = {
             claims: JSON.parse(prompt.split("\nResponse schema:")[0]).assertions.map((a:{id:string}) => ({
@@ -787,6 +805,12 @@ test(
       try {
         const { assignment_id, message_id, reply_request_id } = event.data;
         const exchange = runner.readMessages(mission_id, revision, 0).messages;
+        const question = exchange.find(entry => entry.id === message_id);
+        if (question?.worker_role === "scrutiny") {
+          assert.ok((await call("get_mission", {mission_id})).conversation.open_questions.some((q:{id:string})=>q.id===message_id));
+          await call("send_mission_message", {...fixed, assignment_id, request_id:reply_request_id, reply_to:message_id, text:reviewAnswer, request_reply:false});
+          return { status:202, body:"" };
+        }
         assert.equal(exchange.length, 2);
         assert.equal(exchange[1].reply_to, questionId);
         assert.equal(exchange[1].id, message_id);
@@ -890,7 +914,8 @@ test(
     state = await run("scrutiny");
     assert.match(state.result.reason,/503/);
     assert.equal(state.blocked,null);
-    state = await run("scrutiny");
+    state = await decide({action:"review",role:"scrutiny",target:state.commit,reason:reviewGuidance});
+    assert.ok(reviewerAsked && reviewerReceived);
     assert.equal(state.stage,"orchestrate");
     const repair = { ...feature("repair"), dependsOn: ["single", "batch"] };
     await assert.rejects(

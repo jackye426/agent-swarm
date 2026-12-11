@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { z } from "zod";
 import { Store } from "./store.ts";
 import {
+  messagingAssignments,
   missionMessages,
   openQuestions,
   postMessage,
@@ -16,11 +17,6 @@ import { gitRaw } from "./git.ts";
 import { repositoryInventory } from "./mission.ts";
 import type { Assignment, Mission } from "./types.ts";
 
-function assignments(m: Mission) {
-  return (m.order?.assignments ?? (m.assignment ? [m.assignment] : [])).filter(
-    (a) => a.role === "worker",
-  );
-}
 function pending(store: Store, m: Mission, a: Assignment) {
   const row = store.db
     .prepare(
@@ -96,7 +92,7 @@ async function deliver(
     const { next } = await main.ask(prompt, schema);
     const current = store.read();
     if (
-      !assignments(current).some((worker) => worker.id === a.id) ||
+      !messagingAssignments(current).some((worker) => worker.id === a.id) ||
       !pending(store, current, a)
     )
       return;
@@ -175,7 +171,7 @@ async function drain(store: Store) {
         throw e;
       }
       let m = store.read();
-      for (const a of assignments(m)) {
+      for (const a of messagingAssignments(m)) {
         const through = pending(store, m, a);
         if (through) {
           try {
@@ -196,7 +192,8 @@ async function drain(store: Store) {
       lock.close();
     }
     const state = store.read();
-    if (!assignments(state).some((a) => pending(store, state, a))) return;
+    if (!messagingAssignments(state).some((a) => pending(store, state, a)))
+      return;
   }
 }
 if (import.meta.main) {

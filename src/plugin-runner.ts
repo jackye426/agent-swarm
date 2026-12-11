@@ -24,7 +24,7 @@ import {
 } from "./mission.ts";
 import { ensureJob } from "./plugin-job.ts";
 import { enableDelegation } from "./delegation.ts";
-import { activeWorker, missionMessages, openQuestions, postMessage, type MessageBody } from "./mission-messages.ts";
+import { activeWorker, messagingAssignments, missionMessages, openQuestions, postMessage, type MessageBody } from "./mission-messages.ts";
 import { registerMission } from "./registry.ts";
 import { missionReview } from "./review.ts";
 import { Store } from "./store.ts";
@@ -77,7 +77,7 @@ function view(store: Store, assignmentId?: string, paths?: string[]) {
     const m = store.readState();
     const messages = m.approved ? missionMessages(store, m.approved) : [];
     const worker = m.project && m.approved ? activeWorker(store) : undefined;
-    const parallelWorkers=m.order?.assignments?.filter(a=>a.role==="worker").map(a=>a.id)??[];
+    const parallelWorkers=messagingAssignments(m).map(a=>a.id);
     const planning = !m.project
       ? {
           brief: m.brief,

@@ -1,4 +1,5 @@
 import { z } from "zod";
+import type { Assignment, DispatchRole, MissionState } from "./types.ts";
 import type { Store } from "./store.ts";
 
 // The sender comes from the runner or the authenticated orchestrator endpoint.
@@ -15,6 +16,7 @@ type Entry = MessageBody & {
   assignment: string | null;
   feature: string | null;
   sender: Sender;
+  worker_role?: DispatchRole;
   session: string;
   seq: number;
   at: string;
@@ -41,10 +43,21 @@ export function openQuestions(messages: Entry[]) {
   const answered = new Set(messages.map((m) => m.reply_to));
   return messages.filter((m) => m.request_reply && !answered.has(m.id));
 }
-export function activeWorker(store: Store, id?: string|null) {
+// The CLI check is an executable. All model-backed assignment roles share one mailbox.
+export function messagingAssignments(m: MissionState): Assignment[] {
+  return (m.order?.assignments ?? (m.assignment ? [m.assignment] : [])).filter(
+    (a) => a.role !== "cli",
+  );
+}
+export function activeWorker(store: Store, id?: string | null) {
   const m = store.read();
-  if(id && m.order?.choice.action==="parallel") return m.order.assignments?.find(a=>a.id===id && a.role==="worker");
-  if (m.assignment?.role === "worker") return m.assignment;
+  const assigned = messagingAssignments(m);
+  if (m.order?.assignments?.length || m.assignment)
+    return id
+      ? assigned.find((a) => a.id === id)
+      : assigned.length === 1
+        ? assigned[0]
+        : undefined;
   if (m.stage !== "worker") return;
   if (m.client) return;
   const row = store.db
@@ -57,10 +70,15 @@ export function activeWorker(store: Store, id?: string|null) {
   const d = JSON.parse(String(row.data));
   if (
     d.stage === "worker" &&
+    (!id || id === d.id) &&
     d.revision === m.approved &&
     d.candidate === m.head
   )
-    return d as { id: string; feature: string };
+    return {
+      id: String(d.id),
+      feature: String(d.feature),
+      role: "worker" as const,
+    };
 }
 export function postMessage(
   store: Store,
@@ -124,7 +142,7 @@ export function postMessage(
       throw new Error(
         "Messaging requires the current approved mission revision",
       );
-    const worker = activeWorker(store,assignment);
+    const worker = activeWorker(store, assignment);
     if (
       (assignment !== null && worker?.id !== assignment) ||
       (sender === "worker" && !assignment)
@@ -152,6 +170,7 @@ export function postMessage(
       assignment,
       feature: assignment ? (worker?.feature ?? null) : null,
       sender,
+      worker_role: assignment ? worker?.role : undefined,
       session,
     };
     store.event("mission_message", data);

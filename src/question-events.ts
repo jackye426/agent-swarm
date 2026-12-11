@@ -11,6 +11,7 @@ import {
   webhookKey,
   type WebhookPost,
 } from "./event-webhook.ts";
+import { messagingAssignments } from "./mission-messages.ts";
 import type { Store } from "./store.ts";
 
 export const questionEvent = "worker.question";
@@ -313,7 +314,7 @@ export class QuestionEvents {
       }
       if (!m.approved) return sub.expires;
       const observation = this.topic === workflowEvent;
-      const workers=m.assignment?.role==="worker"?[m.assignment.id]:m.order?.assignments?.filter(a=>a.role==="worker").map(a=>a.id)??[];
+      const workers = messagingAssignments(m).map(a => a.id);
       const row = observation ? store.db.prepare(`
         SELECT seq,at,kind,data FROM events WHERE seq>? AND json_extract(data,'$.revision')=?
         AND (kind IN ('handoff_saved','incomplete_handoff','worker_accepted','validation','workflow_error','workflow_result') OR (kind='mission_message' AND json_extract(data,'$.sender')='worker' AND json_extract(data,'$.request_reply')=0))
