@@ -62,6 +62,8 @@ async function deliver(
       (x) => !x.assignment || x.assignment === a.id,
     );
   const waiting = openQuestions(history).filter((x) => x.sender === "worker");
+  main.messages[0].content +=
+    " This is a conversation turn with the assigned agent. Address its latest message using the mission record, then resume other mission work on a workflow turn. To answer, choose the send action with the original message ID in reply_to.";
   const view = workflowView(store, m);
   const feature = [
     ...m.milestones[m.milestone].features,
@@ -73,8 +75,10 @@ async function deliver(
     assignment: a,
     conversation: history,
     replyRequired: waiting.map((x) => x.id),
-    instruction:
-      "An active assignment or worker message woke you. Reply to an open question directly. You may send progress, a reference, an instruction to investigate, or ask a question. Use continue when no reply is needed.",
+    instruction: waiting.length
+      ? "Reply directly to the following open questions. If the requested information is already in the assignment or history, send it now. " +
+        JSON.stringify(waiting.map((q) => ({ id: q.id, text: q.text })))
+      : "An active assignment or message woke you. You may initiate a message or ask the assigned agent a question. Choose continue if there is nothing to send.",
   });
   const send = messageBody.extend({ action: z.literal("send") });
   const schema = z.object({
