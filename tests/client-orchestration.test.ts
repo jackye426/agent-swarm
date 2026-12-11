@@ -174,6 +174,9 @@ test(
           )
             await untilRestart;
           if (!history.some((m) => m.text === "How should I store the ID?")) {
+            // Hold the first worker response in flight until the proactive owner message is durable.
+            for (let i = 0; i < 300 && !missionMessages(store, m.revision).some(x => x.sender === "orchestrator"); i++) await delay(20);
+            assert.ok(missionMessages(store, m.revision).some(x => x.sender === "orchestrator"));
             tool = {
               text: "How should I store the ID?",
               reply_to: null,
