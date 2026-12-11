@@ -93,7 +93,7 @@ async function deliver(
     const current = store.read();
     if (
       !messagingAssignments(current).some((worker) => worker.id === a.id) ||
-      !pending(store, current, a)
+      pending(store, current, a) !== through
     )
       return;
     if (next.action === "inspect") {
