@@ -63,7 +63,7 @@ async function deliver(
     );
   const waiting = openQuestions(history).filter((x) => x.sender === "worker");
   main.messages[0].content +=
-    " This is a conversation turn with the assigned agent. Address its latest message using the mission record, then resume other mission work on a workflow turn. To answer, choose the send action with the original message ID in reply_to.";
+    " This is a conversation turn with the assigned agent. Address its latest message using the mission record, then resume other mission work on a workflow turn. Your response to a direct question is delivered to the sender and linked to the original message.";
   const view = workflowView(store, m);
   const feature = [
     ...m.milestones[m.milestone].features,
@@ -80,20 +80,72 @@ async function deliver(
         JSON.stringify(waiting.map((q) => ({ id: q.id, text: q.text })))
       : "An active assignment or message woke you. You may initiate a message or ask the assigned agent a question. Choose continue if there is nothing to send.",
   });
+  const currentQuestion = waiting[0];
+  const lookup = (query: { path: string; needle: string }) => {
+    const repo = join(store.dir, "repo.git");
+    const allowed = repositoryInventory(repo, m, true);
+    const source = allowed.includes(query.path)
+      ? gitRaw(repo, "show", a.candidate + ":" + query.path)
+      : "";
+    const offset = source.indexOf(query.needle);
+    const excerpt =
+      source && offset >= 0
+        ? source.slice(Math.max(0, offset - 1000), offset + 4000)
+        : null;
+    store.event("conversation_inspection", {
+      assignment: a.id,
+      revision: m.revision,
+      session: main.id,
+      candidate: a.candidate,
+      ...query,
+      excerpt,
+    });
+    return { path: query.path, excerpt };
+  };
+  if (currentQuestion) {
+    main.inspectRepository = lookup;
+    main.messages.push({ role: "user", content: prompt });
+    prompt =
+      "From the assigned " +
+      a.role +
+      ":\n" +
+      currentQuestion.text +
+      "\n\nWrite your reply to this message.";
+  }
   const send = messageBody.extend({ action: z.literal("send") });
+  const inspect = z.object({
+    action: z.literal("inspect"),
+    path: z.string(),
+    needle: z.string(),
+  });
   const schema = z.object({
     next: z.discriminatedUnion("action", [
       send,
-      z.object({
-        action: z.literal("inspect"),
-        path: z.string(),
-        needle: z.string(),
-      }),
+      inspect,
       z.object({ action: z.literal("continue") }),
     ]),
   });
   for (;;) {
-    const { next } = await main.ask(prompt, schema);
+    const next = currentQuestion
+      ? {
+          action: "send" as const,
+          reply_to: currentQuestion.id,
+          ...(await main.ask(
+            prompt,
+            z.object({
+              text: z.string().trim().min(1).max(12000),
+              request_reply: z.boolean(),
+            }),
+          )),
+        }
+      : (await main.ask(prompt, schema)).next;
+    store.event("conversation_decision", {
+      revision: m.revision,
+      assignment: a.id,
+      session: main.id,
+      through,
+      next,
+    });
     const current = store.read();
     if (
       !messagingAssignments(current).some((worker) => worker.id === a.id) ||
@@ -101,41 +153,15 @@ async function deliver(
     )
       return;
     if (next.action === "inspect") {
-      const repo = join(store.dir, "repo.git");
-      const allowed = repositoryInventory(repo, m, true);
-      const source = allowed.includes(next.path)
-        ? gitRaw(repo, "show", a.candidate + ":" + next.path)
-        : "";
-      const offset = source.indexOf(next.needle);
-      const excerpt =
-        source && offset >= 0
-          ? source.slice(Math.max(0, offset - 1000), offset + 4000)
-          : null;
-      store.event("conversation_inspection", {
-        assignment: a.id,
-        revision: m.revision,
-        session: main.id,
-        candidate: a.candidate,
-        path: next.path,
-        needle: next.needle,
-        excerpt,
-      });
       prompt = JSON.stringify({
-        path: next.path,
-        excerpt,
+        ...lookup(next),
         replyRequired: waiting.map((q) => q.id),
       });
       continue;
     }
-    if (next.action === "continue" && waiting.length) {
-      prompt =
-        "An explicit question is awaiting a reply: " + JSON.stringify(waiting);
-      continue;
-    }
     if (next.action === "send") {
       const parent =
-        next.reply_to ??
-        (waiting.length === 1 && !next.request_reply ? waiting[0].id : null);
+        next.reply_to ?? (waiting.length === 1 ? waiting[0].id : null);
       if (
         parent &&
         !history.some((x) => x.id === parent && x.sender === "worker")

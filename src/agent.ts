@@ -23,6 +23,10 @@ export interface WorkerChannel {
   needsAttention(): boolean;
   finish(): boolean;
 }
+export const inspectionInput = z.object({
+  path: z.string(),
+  needle: z.string(),
+});
 export const messageTool = {
   name: "send_mission_message",
   description:
@@ -58,6 +62,7 @@ export class Agent {
   effort?: string;
   channel?: WorkerChannel;
   shell?: WorkerShell;
+  inspectRepository?: (input: z.infer<typeof inspectionInput>) => unknown;
   private tools() {
     const tools: ModelTool[] = this.channel ? [messageTool] : [];
     if (this.shell)
@@ -67,6 +72,14 @@ export class Agent {
           "Run Bash in the assigned checkout. Read repository files, edit assigned files, and run focused checks. Edits in assigned paths persist across calls.",
         strict: true,
         parameters: z.toJSONSchema(bashInput, { target: "draft-7" }),
+      });
+    if (this.inspectRepository)
+      tools.push({
+        name: "inspect_repository",
+        description:
+          "Read an excerpt of an assigned repository file when needed to answer a question.",
+        strict: true,
+        parameters: z.toJSONSchema(inspectionInput, { target: "draft-7" }),
       });
     return tools;
   }
@@ -233,6 +246,11 @@ export class Agent {
             const args = JSON.parse(call.arguments);
             if (call.name === "bash" && this.shell) {
               result = this.shell.run(bashInput.parse(args).command);
+            } else if (
+              call.name === "inspect_repository" &&
+              this.inspectRepository
+            ) {
+              result = this.inspectRepository(inspectionInput.parse(args));
             } else if (call.name === messageTool.name && this.channel) {
               this.channel.send(messageBody.parse(args));
               result = { delivered: true };

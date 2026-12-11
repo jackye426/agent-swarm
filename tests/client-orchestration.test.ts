@@ -121,7 +121,8 @@ test(
           reply_to: string | null;
         };
         let content, tool;
-        if (!tools) {
+        let toolName="send_mission_message";
+        if (!tools || tools.some((t:{function:{name:string}})=>t.function.name==="inspect_repository")) {
           const info = JSON.parse(
             prompts
               .findLast(
@@ -146,35 +147,19 @@ test(
             !restarted
           )
             await untilRestart;
-          const latest = JSON.parse(
-            prompts.at(-1)!.split("\nResponse schema:")[0],
-          );
-          const next =
-            question &&
-            history.some((x) => x.sender === "orchestrator") &&
-            !latest.excerpt
-              ? {
-                  action: "inspect",
-                  path: "record.mjs",
-                  needle: "function toRecord",
-                }
-              : question && history.some((x) => x.sender === "orchestrator")
-                ? {
-                    action: "send",
-                    text: "Keep the supplied ID including its prefix.",
-                    reply_to: question.id,
-                    request_reply: false,
-                  }
-                : info.feature &&
-                    !history.some((x) => x.sender === "orchestrator")
-                  ? {
-                      action: "send",
-                      text: "Which behavior are you testing?",
-                      reply_to: null,
-                      request_reply: true,
-                    }
-                  : { action: "continue" };
-          content = { next };
+          const hasInspection=messages.some((m:{role:string,content?:string})=>m.role==="tool" && m.content?.includes("function toRecord"));
+          if (question && history.some(x=>x.sender==="orchestrator")) {
+            if (!hasInspection) {
+              toolName="inspect_repository";
+              tool={path:"record.mjs",needle:"function toRecord"};
+            } else content={text:"Keep the supplied ID including its prefix.",request_reply:false};
+          } else if (question) {
+            content={text:"Which behavior are you testing?",request_reply:true};
+          } else {
+            content={next:info.feature&&!history.some(x=>x.sender==="orchestrator")
+              ? {action:"send",text:"Which behavior are you testing?",reply_to:null,request_reply:true}
+              : {action:"continue"}};
+          }
         } else {
           const history: Item[] = prompts
             .filter((p) => p.startsWith("Shared mission conversation."))
@@ -245,7 +230,7 @@ test(
               tool_calls: [
                 {
                   function: {
-                    name: "send_mission_message",
+                    name: toolName,
                     arguments: JSON.stringify(tool),
                   },
                 },
