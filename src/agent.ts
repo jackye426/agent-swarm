@@ -138,7 +138,7 @@ export class Agent {
     if (assignment?.id !== id || assignment.role !== this.role) return;
     this.channel = new WorkerConversation(this.store, m, feature, id, this.id);
     this.messages[0].content +=
-      " You can send_mission_message to the main orchestrator at any point. Ask for clarification, share progress, or reply to a question. Set request_reply when you need an answer to continue. You own your observations and verdict.";
+      " You can send_mission_message to the main orchestrator at any point. Ask for clarification, share progress, or reply to a question. Set request_reply when you need an answer to continue. When the response schema offers next.action, select send_mission_message to send directly or submit to return your result. You own your observations and verdict.";
   }
   async closeConversation(observation: unknown) {
     if (!this.channel || this.channel.finish()) return;
@@ -160,7 +160,21 @@ export class Agent {
     schema: T,
     finalWorkerTurn = false,
   ): Promise<z.infer<T>> {
-    const shape = z.toJSONSchema(schema, { target: "draft-7" });
+    // Some chat-completions providers answer only in the requested JSON schema
+    // even when native tools are offered. Keep the mailbox reachable on those turns.
+    const channel = this.channel;
+    const structuredTurn =
+      channel && !this.shell && this.provider === "chat-completions"
+        ? z.object({
+            next: z.discriminatedUnion("action", [
+              messageBody.extend({ action: z.literal("send_mission_message") }),
+              z.object({ action: z.literal("submit"), result: schema }),
+            ]),
+          })
+        : undefined;
+    const shape = z.toJSONSchema(structuredTurn ?? schema, {
+      target: "draft-7",
+    });
     this.messages.push({
       role: "user",
       content: prompt + "\nResponse schema: " + JSON.stringify(shape),
@@ -234,6 +248,33 @@ export class Agent {
           });
         }
         continue;
+      }
+      if (structuredTurn && channel) {
+        try {
+          const { next } = structuredTurn.parse(JSON.parse(reply.content));
+          if (next.action === "send_mission_message") {
+            channel.send(messageBody.parse(next));
+            this.messages.push({ role: "assistant", content: reply.content });
+            continue;
+          }
+          if (!("result" in next)) throw Error("Missing assignment result");
+          reply.content = JSON.stringify(next.result);
+        } catch (error) {
+          if (++invalid >= 2)
+            throw new Error(
+              "Invalid " +
+                this.role +
+                " response: " +
+                String(error).slice(0, 500),
+            );
+          this.messages.push({
+            role: "user",
+            content:
+              "Choose next.action send_mission_message to contact the orchestrator or submit to return your result. " +
+              String(error).slice(0, 350),
+          });
+          continue;
+        }
       }
       // Include messages received while a provider was generating an edit or handoff.
       if (this.channel?.needsAttention()) {

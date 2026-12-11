@@ -558,9 +558,9 @@ test(
             if (!reviewerAsked) {
               reviewerAsked = true;
               res.setHeader("content-type", "application/json");
-              res.end(JSON.stringify({choices:[{message:{tool_calls:[{id:"ask_review",function:{
-                name:"send_mission_message",arguments:JSON.stringify({text:"Which examples should I inspect?",reply_to:null,request_reply:true})
-              }}]}}]}));
+              res.end(JSON.stringify({choices:[{message:{content:JSON.stringify({next:{
+                action:"send_mission_message",text:"Which examples should I inspect?",reply_to:null,request_reply:true
+              }})}}]}));
               return;
             }
             reviewerReceived = JSON.stringify(messages).includes(reviewAnswer);
@@ -636,7 +636,7 @@ test(
         res.setHeader("content-type", "application/json");
         res.end(
           JSON.stringify({
-            choices: [{ message: { content: JSON.stringify(reply) } }],
+            choices: [{ message: { content: JSON.stringify(model==="review" ? {next:{action:"submit",result:reply}} : reply) } }],
           }),
         );
       }),
